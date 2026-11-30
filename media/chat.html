@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src {{cspSource}} data:; style-src {{cspSource}}; script-src 'nonce-{{nonce}}';">
+	<link rel="stylesheet" href="{{styleUri}}">
+	<title>Local AI Chat</title>
+</head>
+<body>
+	<main class="chat">
+		<header class="chat__header">
+			<h1>Local AI Chat</h1>
+			<label for="model-select">Model</label>
+			<select id="model-select">
+				<option value="local-default">Local model (not connected)</option>
+			</select>
+		</header>
+		<ol id="messages" class="messages" aria-live="polite" aria-label="Conversation"></ol>
+		<form id="chat-form" class="composer">
+			<label class="visually-hidden" for="message-input">Message</label>
+			<textarea id="message-input" rows="3" placeholder="Write a message" required></textarea>
+			<button id="send-button" type="submit" disabled>Send</button>
+		</form>
+	</main>
+	<script nonce="{{nonce}}" src="{{scriptUri}}"></script>
+</body>
+</html>

@@ -17,7 +17,26 @@
         "command": "local-ai-chat-view.helloWorld",
         "title": "Hello World"
       }
-    ]
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "local-ai-chat-view",
+          "title": "Local AI Chat",
+          "icon": "resources/chat.svg"
+        }
+      ]
+    },
+    "views": {
+      "local-ai-chat-view": [
+        {
+          "type": "webview",
+          "id": "local-ai-chat-view.chatView",
+          "name": "Chat",
+          "icon": "resources/chat.svg"
+        }
+      ]
+    }
   },
   "scripts": {
     "vscode:prepublish": "bun run package",
