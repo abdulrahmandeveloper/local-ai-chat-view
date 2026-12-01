@@ -1,8 +1,9 @@
 {
   "name": "local-ai-chat-view",
   "displayName": "Local AI Chat View",
-  "description": "An extension for connecting your local AI with VS code  and chatting with it.",
-  "version": "0.0.1",
+  "description": "Chat with local Ollama models from the VS Code sidebar.",
+  "publisher": "Abdulrahman",
+  "version": "0.1.0",
   "engines": {
     "vscode": "^1.146.0"
   },
@@ -10,6 +11,7 @@
     "Other"
   ],
   "activationEvents": [
+    "onView:local-ai-chat-view.chatView",
     "onCommand:local-ai-chat-view.helloWorld",
     "onCommand:local-ai-chat-view.attachFiles",
     "onCommand:local-ai-chat-view.attachImages",
@@ -91,15 +93,17 @@
     }
   },
   "scripts": {
-    "vscode:prepublish": "bun run package",
+    "vscode:prepublish": "bun run build:production",
     "compile": "bun run check-types && bun run lint && node esbuild.js",
     "watch": "npm-run-all -p watch:*",
     "watch:esbuild": "node esbuild.js --watch",
     "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",
-    "package": "bun run check-types && bun run lint && node esbuild.js --production",
+    "build:production": "bun run check-types && bun run lint && node esbuild.js --production",
+    "package": "bunx @vscode/vsce package --no-dependencies",
+    "package:list": "bun run build:production && bunx @vscode/vsce ls --no-dependencies",
     "compile-tests": "tsc -p . --outDir out",
     "watch-tests": "tsc -p . -w --outDir out",
-    "pretest": "bun run compile-tests && bun run compile && bun run lint",
+    "pretest": "bun run compile-tests && bun run compile",
     "check-types": "tsc --noEmit",
     "lint": "eslint src",
     "test": "vscode-test"
