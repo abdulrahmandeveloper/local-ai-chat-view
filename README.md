@@ -13,6 +13,8 @@ workspace, or add hidden prompt context.
 - GPT-OSS reasoning sections for `message.thinking`
 - Optional context length, temperature, output limit, reasoning effort, and system prompt
 - Request inspector showing the payload and conversation message count
+- Agent mode with native Ollama tool calling for workspace inspection and approved changes
+- Explicit per-change approval with a diff preview
 - VS Code theme and narrow-sidebar styling
 
 ## Requirements
@@ -21,6 +23,21 @@ workspace, or add hidden prompt context.
 - Ollama running locally on port `11434`
 
 The extension communicates only with `127.0.0.1:11434` and rejects HTTP redirects.
+
+## Agent mode
+
+Agent mode requires a trusted local workspace. On first use, select the workspace
+folder that defines the agent's boundary. The agent can list directories, read
+bounded text files, search workspace-relative file globs, create directories and
+new files, and propose exact-match edits.
+
+Every file or directory modification requires approval in the sidebar. File edits
+are previewed and checked again before application. Existing files are never
+overwritten by `create_file`; ambiguous edits, symlinks, paths outside the
+selected folder, and common credential/private-key locations are blocked.
+Operations use VS Code workspace APIs and do not save unsaved edits automatically.
+The agent loop defaults to 8 iterations (configurable from 1 to 16). No terminal
+execution, deletion, or external network tools are available.
 
 ## Manual testing
 
@@ -31,6 +48,8 @@ The extension communicates only with `127.0.0.1:11434` and rejects HTTP redirect
 5. Confirm that installed models appear and the status becomes **Connected**.
 6. Send a prompt. Open **Settings** to configure inference parameters.
 7. Use **Stop** during generation and **New conversation** to clear history.
+8. Select **Agent**, choose a workspace folder, and ask it to inspect a file or
+   propose a change. Approve or reject each proposed modification in the sidebar.
 
 Stop Ollama and refresh models to test the disconnected state.
 

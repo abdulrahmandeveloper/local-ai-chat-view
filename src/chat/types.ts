@@ -4,6 +4,23 @@ export interface ConversationMessage {
   thinking?: string;
 }
 
+export interface ToolCall {
+  id?: string;
+  type?: "function";
+  function: {
+    name: string;
+    arguments: Record<string, unknown>;
+  };
+}
+
+export interface AgentMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+  thinking?: string;
+  tool_calls?: ToolCall[];
+  name?: string;
+}
+
 export interface InferenceOptions {
   num_ctx: number;
   temperature?: number;
@@ -18,10 +35,58 @@ export interface ChatPayload {
   options: InferenceOptions;
 }
 
+export interface AgentPayload {
+  model: string;
+  messages: AgentMessage[];
+  stream: true;
+  options: InferenceOptions;
+  maxIterations: number;
+}
+
+export interface OllamaAgentPayload {
+  model: string;
+  messages: AgentMessage[];
+  stream: true;
+  options: InferenceOptions;
+  tools: OllamaToolDefinition[];
+}
+
+export interface OllamaToolDefinition {
+  type: "function";
+  function: {
+    name: string;
+    description: string;
+    parameters: {
+      type: "object";
+      properties: Record<
+        string,
+        { type: "string"; description: string }
+      >;
+      required: string[];
+      additionalProperties: false;
+    };
+  };
+}
+
+export interface AgentToolStatus {
+  requestId: string;
+  iteration: number;
+  toolName: string;
+  targetPath: string;
+  operation: string;
+}
+
+export interface PendingToolApproval extends AgentToolStatus {
+  approvalId: string;
+  diff: string;
+}
+
 export type WebviewRequest =
   | { type: "getModels" }
   | { type: "chat"; requestId: string; payload: ChatPayload }
+  | { type: "agent"; requestId: string; payload: AgentPayload }
   | { type: "cancel"; requestId: string }
+  | { type: "approveTool"; approvalId: string; approved: boolean }
   | { type: "newConversation" };
 
 export type ChatStatus =
@@ -31,11 +96,33 @@ export type ChatStatus =
   | "generating"
   | "error";
 
+export type InspectorPayload =
+  | { mode: "chat"; payload: ChatPayload }
+  | {
+      mode: "agent";
+      payload: OllamaAgentPayload;
+    };
+
 export type ExtensionResponse =
   | { type: "status"; status: ChatStatus; message?: string }
-  | { type: "models"; models: Array<{ name: string; size: number; modifiedAt: string }> }
+  | {
+      type: "models";
+      models: Array<{ name: string; size: number; modifiedAt: string }>;
+    }
   | { type: "chatChunk"; requestId: string; content: string; thinking: string }
   | { type: "chatDone"; requestId: string }
+  | { type: "agentDone"; requestId: string; messages: AgentMessage[] }
+  | { type: "agentHistory"; requestId: string; messages: AgentMessage[] }
   | { type: "chatError"; requestId: string; message: string }
   | { type: "chatCancelled"; requestId: string }
-  | { type: "requestInspector"; requestId: string; payload: ChatPayload };
+  | { type: "agentStatus"; status: AgentToolStatus }
+  | { type: "toolApproval"; approval: PendingToolApproval }
+  | {
+      type: "toolResult";
+      requestId: string;
+      toolName: string;
+      targetPath: string;
+      result: string;
+      approved: boolean | null;
+    }
+  | { type: "requestInspector"; requestId: string; request: InspectorPayload };

@@ -11,6 +11,11 @@
 	<main class="chat">
 		<header class="chat__header">
 			<h1>Local AI Chat</h1>
+			<label for="mode-select">Mode</label>
+			<select id="mode-select" aria-label="Chat mode">
+				<option value="chat">Chat</option>
+				<option value="agent">Agent</option>
+			</select>
 			<div class="model-row">
 				<label for="model-select">Model</label>
 				<button id="refresh-button" type="button" title="Refresh installed models" aria-label="Refresh installed models">Refresh</button>
@@ -19,6 +24,7 @@
 				<option value="">Connecting to Ollama...</option>
 			</select>
 			<div id="connection-status" class="status status--connecting" role="status">Connecting...</div>
+			<div id="agent-status" class="agent-status" role="status" hidden></div>
 			<div class="header-actions">
 				<button id="new-conversation-button" type="button">New conversation</button>
 				<button id="stop-button" type="button" hidden>Stop</button>
@@ -46,6 +52,9 @@
 							<option value="high">High</option>
 						</select>
 					</label>
+					<label id="iterations-setting" for="max-iterations">Maximum agent iterations
+						<input id="max-iterations" type="number" min="1" max="16" step="1" value="8">
+					</label>
 					<label class="settings-wide" for="system-prompt">System prompt
 						<textarea id="system-prompt" rows="2" placeholder="Optional system prompt"></textarea>
 					</label>
@@ -59,6 +68,16 @@
 				<summary>Request inspector</summary>
 				<pre id="inspector-content">No request submitted yet.</pre>
 			</details>
+			<section id="approval-panel" class="approval" aria-live="polite" hidden>
+				<strong id="approval-title">Approval required</strong>
+				<div id="approval-operation"></div>
+				<code id="approval-path"></code>
+				<pre id="approval-diff"></pre>
+				<div class="approval-actions">
+					<button id="approve-button" type="button">Approve</button>
+					<button id="reject-button" type="button">Reject</button>
+				</div>
+			</section>
 			<label class="visually-hidden" for="message-input">Message</label>
 			<textarea id="message-input" rows="3" placeholder="Write a message" required></textarea>
 			<div class="composer-actions">

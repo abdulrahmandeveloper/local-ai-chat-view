@@ -5,12 +5,17 @@ declare function acquireVsCodeApi(): {
 };
 
 import {
+  AgentMessage,
+  AgentPayload,
   ChatPayload,
   ChatStatus,
   ConversationMessage,
   ExtensionResponse,
+  PendingToolApproval,
   WebviewRequest,
 } from "./types";
+
+type ChatMode = "chat" | "agent";
 
 interface ModelInfo {
   name: string;
@@ -20,80 +25,26 @@ interface ModelInfo {
 
 interface ChatViewState {
   selectedModel?: string;
-  conversation: ConversationMessage[];
+  mode: ChatMode;
+  chatConversation: ConversationMessage[];
+  agentConversation: AgentMessage[];
   systemPrompt: string;
   numCtx: number;
   temperature?: number;
   numPredict?: number;
   reasoningEffort?: "low" | "medium" | "high";
   historyEnabled: boolean;
+  maxIterations: number;
 }
 
 const vscode = acquireVsCodeApi();
-const stored = vscode.getState();
-const initialState: ChatViewState =
-  stored && typeof stored === "object"
-    ? {
-        selectedModel:
-          "selectedModel" in stored && typeof stored.selectedModel === "string"
-            ? stored.selectedModel
-            : undefined,
-        conversation:
-          "conversation" in stored && Array.isArray(stored.conversation)
-            ? stored.conversation.filter(
-                (item): item is ConversationMessage =>
-                  typeof item === "object" &&
-                  item !== null &&
-                  (item.role === "user" ||
-                    item.role === "assistant" ||
-                    item.role === "system") &&
-                  typeof item.content === "string",
-              )
-            : [],
-        systemPrompt:
-          "systemPrompt" in stored && typeof stored.systemPrompt === "string"
-            ? stored.systemPrompt
-            : "",
-        numCtx:
-          "numCtx" in stored &&
-          typeof stored.numCtx === "number" &&
-          stored.numCtx >= 256
-            ? stored.numCtx
-            : 4096,
-        temperature:
-          "temperature" in stored &&
-          typeof stored.temperature === "number"
-            ? stored.temperature
-            : undefined,
-        numPredict:
-          "numPredict" in stored &&
-          typeof stored.numPredict === "number"
-            ? stored.numPredict
-            : undefined,
-        reasoningEffort:
-          "reasoningEffort" in stored &&
-          (stored.reasoningEffort === "low" ||
-            stored.reasoningEffort === "medium" ||
-            stored.reasoningEffort === "high")
-            ? stored.reasoningEffort
-            : undefined,
-        historyEnabled:
-          "historyEnabled" in stored
-            ? stored.historyEnabled === true
-            : true,
-      }
-    : {
-        conversation: [],
-        systemPrompt: "",
-        numCtx: 4096,
-        historyEnabled: true,
-      };
-
-let state = initialState;
+const state = loadState(vscode.getState());
 let status: ChatStatus = "connecting";
 let models: ModelInfo[] = [];
 let activeRequestId: string | null = null;
+let activeMode: ChatMode = state.mode;
 let activeAssistantItem: HTMLLIElement | null = null;
+let activeApproval: PendingToolApproval | null = null;
 let streamedContent = "";
 let streamedThinking = "";
 
@@ -101,6 +52,7 @@ const chatForm = requiredElement<HTMLFormElement>("chat-form");
 const messageInput = requiredElement<HTMLTextAreaElement>("message-input");
 const messageList = requiredElement<HTMLOListElement>("messages");
 const modelSelect = requiredElement<HTMLSelectElement>("model-select");
+const modeSelect = requiredElement<HTMLSelectElement>("mode-select");
 const sendButton = requiredElement<HTMLButtonElement>("send-button");
 const stopButton = requiredElement<HTMLButtonElement>("stop-button");
 const refreshButton = requiredElement<HTMLButtonElement>("refresh-button");
@@ -108,11 +60,13 @@ const newConversationButton =
   requiredElement<HTMLButtonElement>("new-conversation-button");
 const connectionStatus =
   requiredElement<HTMLDivElement>("connection-status");
-const contextLength =
-  requiredElement<HTMLInputElement>("context-length");
-const temperatureInput =
-  requiredElement<HTMLInputElement>("temperature");
+const agentStatus = requiredElement<HTMLDivElement>("agent-status");
+const contextLength = requiredElement<HTMLInputElement>("context-length");
+const temperatureInput = requiredElement<HTMLInputElement>("temperature");
 const maxOutput = requiredElement<HTMLInputElement>("max-output");
+const maxIterations = requiredElement<HTMLInputElement>("max-iterations");
+const iterationsSetting =
+  requiredElement<HTMLLabelElement>("iterations-setting");
 const reasoningEffort =
   requiredElement<HTMLSelectElement>("reasoning-effort");
 const systemPrompt = requiredElement<HTMLTextAreaElement>("system-prompt");
@@ -121,27 +75,126 @@ const historyEnabled =
 const inspectorContent =
   requiredElement<HTMLPreElement>("inspector-content");
 const messageCount = requiredElement<HTMLSpanElement>("message-count");
+const approvalPanel = requiredElement<HTMLElement>("approval-panel");
+const approvalOperation =
+  requiredElement<HTMLDivElement>("approval-operation");
+const approvalPath = requiredElement<HTMLElement>("approval-path");
+const approvalDiff = requiredElement<HTMLPreElement>("approval-diff");
+const approveButton = requiredElement<HTMLButtonElement>("approve-button");
+const rejectButton = requiredElement<HTMLButtonElement>("reject-button");
 
 contextLength.value = String(state.numCtx);
-temperatureInput.value =
-  state.temperature === undefined ? "" : String(state.temperature);
-maxOutput.value =
-  state.numPredict === undefined ? "" : String(state.numPredict);
+temperatureInput.value = state.temperature === undefined ? "" : String(state.temperature);
+maxOutput.value = state.numPredict === undefined ? "" : String(state.numPredict);
+maxIterations.value = String(state.maxIterations);
 reasoningEffort.value = state.reasoningEffort ?? "";
 systemPrompt.value = state.systemPrompt;
 historyEnabled.checked = state.historyEnabled;
+modeSelect.value = state.mode;
 
-for (const message of state.conversation) {
+for (const message of state.chatConversation) {
   if (message.role !== "system") {
     appendMessage(message.role, message.content, message.thinking);
   }
 }
+for (const message of state.agentConversation) {
+  if (message.role === "system") {continue;}
+  appendMessage(
+    message.role === "tool" ? "tool" : message.role,
+    message.content,
+    message.thinking,
+    message.name,
+  );
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function loadState(value: unknown): ChatViewState {
+  const saved = isRecord(value) ? value : {};
+  const chatValue = Array.isArray(saved.chatConversation)
+    ? saved.chatConversation
+    : Array.isArray(saved.conversation)
+      ? saved.conversation
+      : [];
+  const chatConversation = chatValue.filter(isConversationMessage);
+  const agentConversation = Array.isArray(saved.agentConversation)
+    ? saved.agentConversation.filter(isAgentMessage)
+    : [];
+  return {
+    selectedModel:
+      typeof saved.selectedModel === "string" ? saved.selectedModel : undefined,
+    mode: saved.mode === "agent" ? "agent" : "chat",
+    chatConversation,
+    agentConversation,
+    systemPrompt:
+      typeof saved.systemPrompt === "string" ? saved.systemPrompt : "",
+    numCtx:
+      typeof saved.numCtx === "number" &&
+      Number.isInteger(saved.numCtx) &&
+      saved.numCtx >= 256 &&
+      saved.numCtx <= 131072
+        ? saved.numCtx
+        : 4096,
+    temperature:
+      typeof saved.temperature === "number" ? saved.temperature : undefined,
+    numPredict:
+      typeof saved.numPredict === "number" ? saved.numPredict : undefined,
+    reasoningEffort:
+      saved.reasoningEffort === "low" ||
+      saved.reasoningEffort === "medium" ||
+      saved.reasoningEffort === "high"
+        ? saved.reasoningEffort
+        : undefined,
+    historyEnabled: saved.historyEnabled !== false,
+    maxIterations:
+      typeof saved.maxIterations === "number" &&
+      Number.isInteger(saved.maxIterations) &&
+      saved.maxIterations >= 1 &&
+      saved.maxIterations <= 16
+        ? saved.maxIterations
+        : 8,
+  };
+}
+
+function isConversationMessage(value: unknown): value is ConversationMessage {
+  return (
+    isRecord(value) &&
+    (value.role === "system" ||
+      value.role === "user" ||
+      value.role === "assistant") &&
+    typeof value.content === "string"
+  );
+}
+
+function isAgentMessage(value: unknown): value is AgentMessage {
+  if (
+    !isRecord(value) ||
+    (value.role !== "system" &&
+      value.role !== "user" &&
+      value.role !== "assistant" &&
+      value.role !== "tool") ||
+    typeof value.content !== "string"
+  ) {
+    return false;
+  }
+  if (value.tool_calls === undefined) {return true;}
+  return (
+    Array.isArray(value.tool_calls) &&
+    value.tool_calls.every(
+      (call) =>
+        isRecord(call) &&
+        isRecord(call.function) &&
+        typeof call.function.name === "string" &&
+        isRecord(call.function.arguments),
+    )
+  );
+}
 
 function requiredElement<T extends HTMLElement>(id: string): T {
   const element = document.getElementById(id);
-  if (!element) {
-    throw new Error(`Missing required chat element: ${id}`);
-  }
+  if (!element) {throw new Error(`Missing required chat element: ${id}`);}
   return element as T;
 }
 
@@ -156,7 +209,7 @@ function setStatus(nextStatus: ChatStatus, message?: string): void {
     connecting: "Connecting to Ollama...",
     disconnected: "Ollama is not available",
     ready: "Connected",
-    generating: "Generating...",
+    generating: activeMode === "agent" ? "Agent working..." : "Generating...",
     error: "Ollama error",
   };
   connectionStatus.textContent = message
@@ -166,29 +219,47 @@ function setStatus(nextStatus: ChatStatus, message?: string): void {
 }
 
 function updateControls(): void {
+  const generating = activeRequestId !== null;
   const hasModel = models.some((model) => model.name === modelSelect.value);
-  const generating = status === "generating" && activeRequestId !== null;
+  const conversation =
+    modeSelect.value === "agent"
+      ? state.agentConversation
+      : state.chatConversation;
   modelSelect.disabled = generating;
+  modeSelect.disabled = generating;
   refreshButton.disabled = generating;
   stopButton.hidden = !generating;
+  stopButton.textContent =
+    activeMode === "agent" ? "Stop agent" : "Stop generation";
+  iterationsSetting.hidden = modeSelect.value !== "agent";
   sendButton.disabled =
     generating ||
     status !== "ready" ||
     !hasModel ||
     messageInput.value.trim().length === 0;
-  sendButton.textContent = generating ? "Generating..." : "Send";
-  messageCount.textContent = `${state.conversation.length} messages`;
+  sendButton.textContent = generating
+    ? activeMode === "agent"
+      ? "Agent working..."
+      : "Generating..."
+    : modeSelect.value === "agent"
+      ? "Run agent"
+      : "Send";
+  messageCount.textContent = `${conversation.length} messages`;
 }
 
 function appendMessage(
-  role: "user" | "assistant",
+  role: "user" | "assistant" | "tool",
   text: string,
   thinking = "",
+  toolName?: string,
 ): HTMLLIElement {
   const item = document.createElement("li");
   item.className = `message message--${role}`;
-  if (role === "assistant" && thinking) {
-    appendThinking(item, thinking);
+  if (role === "assistant" && thinking) {appendThinking(item, thinking);}
+  if (role === "tool") {
+    const title = document.createElement("strong");
+    title.textContent = `Tool result${toolName ? ` · ${toolName}` : ""}`;
+    item.append(title);
   }
   const content = document.createElement("span");
   content.className = "message__content";
@@ -212,51 +283,110 @@ function appendThinking(item: HTMLLIElement, thinking: string): void {
     item.prepend(details);
   }
   const pre = details.querySelector<HTMLPreElement>("pre");
-  if (pre) {
-    pre.textContent = thinking;
-  }
+  if (pre) {pre.textContent = thinking;}
 }
 
 function scrollToLatest(): void {
   const nearBottom =
-    messageList.scrollHeight - messageList.scrollTop - messageList.clientHeight <
-    100;
-  if (nearBottom || status === "generating") {
-    messageList.scrollTop = messageList.scrollHeight;
-  }
+    messageList.scrollHeight - messageList.scrollTop - messageList.clientHeight < 100;
+  if (nearBottom || activeRequestId) {messageList.scrollTop = messageList.scrollHeight;}
 }
 
 function isExtensionResponse(value: unknown): value is ExtensionResponse {
-  if (!value || typeof value !== "object" || !("type" in value)) {
-    return false;
+  if (!isRecord(value) || typeof value.type !== "string") {return false;}
+  switch (value.type) {
+    case "status":
+      return (
+        value.status === "connecting" ||
+        value.status === "disconnected" ||
+        value.status === "ready" ||
+        value.status === "generating" ||
+        value.status === "error"
+      );
+    case "models":
+      return Array.isArray(value.models);
+    case "chatChunk":
+      return (
+        typeof value.requestId === "string" &&
+        typeof value.content === "string" &&
+        typeof value.thinking === "string"
+      );
+    case "chatDone":
+    case "chatCancelled":
+      return typeof value.requestId === "string";
+    case "agentDone":
+      return (
+        typeof value.requestId === "string" &&
+        Array.isArray(value.messages) &&
+        value.messages.every(isAgentMessage)
+      );
+    case "agentHistory":
+      return (
+        typeof value.requestId === "string" &&
+        Array.isArray(value.messages) &&
+        value.messages.every(isAgentMessage)
+      );
+    case "chatError":
+      return typeof value.requestId === "string" && typeof value.message === "string";
+    case "agentStatus":
+      return (
+        isRecord(value.status) &&
+        typeof value.status.requestId === "string" &&
+        typeof value.status.iteration === "number" &&
+        typeof value.status.toolName === "string" &&
+        typeof value.status.targetPath === "string" &&
+        typeof value.status.operation === "string"
+      );
+    case "toolApproval":
+      return (
+        isRecord(value.approval) &&
+        typeof value.approval.approvalId === "string" &&
+        typeof value.approval.requestId === "string" &&
+        typeof value.approval.toolName === "string" &&
+        typeof value.approval.targetPath === "string" &&
+        typeof value.approval.operation === "string" &&
+        typeof value.approval.diff === "string"
+      );
+    case "toolResult":
+      return (
+        typeof value.requestId === "string" &&
+        typeof value.toolName === "string" &&
+        typeof value.targetPath === "string" &&
+        typeof value.result === "string" &&
+        (typeof value.approved === "boolean" || value.approved === null)
+      );
+    case "requestInspector":
+      return (
+        typeof value.requestId === "string" &&
+        isRecord(value.request) &&
+        (value.request.mode === "chat" || value.request.mode === "agent")
+      );
+    default:
+      return false;
   }
-  return typeof value.type === "string";
 }
 
-window.addEventListener("message", (event) => {
-  const data: unknown = event.data;
-  if (!isExtensionResponse(data)) {
-    return;
-  }
+window.addEventListener("message", (event: MessageEvent<unknown>) => {
+  const data = event.data;
+  if (!isExtensionResponse(data)) {return;}
 
   if (data.type === "status") {
     setStatus(data.status, data.message);
   } else if (data.type === "models") {
     models = data.models.filter(
       (model): model is ModelInfo =>
-        typeof model.name === "string" && model.name.length > 0,
+        isRecord(model) &&
+        typeof model.name === "string" &&
+        model.name.length > 0 &&
+        typeof model.size === "number" &&
+        typeof model.modifiedAt === "string",
     );
     modelSelect.replaceChildren();
     if (models.length === 0) {
       modelSelect.add(new Option("No models installed", ""));
     } else {
-      for (const model of models) {
-        modelSelect.add(new Option(model.name, model.name));
-      }
-      if (
-        state.selectedModel &&
-        models.some((model) => model.name === state.selectedModel)
-      ) {
+      for (const model of models) {modelSelect.add(new Option(model.name, model.name));}
+      if (state.selectedModel && models.some((model) => model.name === state.selectedModel)) {
         modelSelect.value = state.selectedModel;
       } else {
         modelSelect.value = models[0].name;
@@ -266,106 +396,149 @@ window.addEventListener("message", (event) => {
     }
     updateControls();
   } else if (data.type === "chatChunk") {
-    if (data.requestId !== activeRequestId) {
-      return;
-    }
+    if (data.requestId !== activeRequestId) {return;}
     streamedContent += data.content;
     streamedThinking += data.thinking;
     if (!activeAssistantItem) {
-      activeAssistantItem = appendMessage("assistant", streamedContent, streamedThinking);
+      activeAssistantItem = appendMessage(
+        "assistant",
+        streamedContent,
+        streamedThinking,
+      );
     } else {
-      if (streamedThinking) {
-        appendThinking(activeAssistantItem, streamedThinking);
-      }
+      if (streamedThinking) {appendThinking(activeAssistantItem, streamedThinking);}
       const content =
         activeAssistantItem.querySelector<HTMLSpanElement>(".message__content");
-      if (content) {
-        content.textContent = streamedContent;
-      }
+      if (content) {content.textContent = streamedContent;}
     }
   } else if (data.type === "chatDone") {
-    if (data.requestId !== activeRequestId) {
-      return;
+    if (data.requestId !== activeRequestId) {return;}
+    state.chatConversation.push({
+      role: "assistant",
+      content: streamedContent,
+      thinking: streamedThinking || undefined,
+    });
+    saveState();
+    finishActiveRequest();
+  } else if (data.type === "agentDone") {
+    if (data.requestId !== activeRequestId) {return;}
+    state.agentConversation = data.messages.filter(
+      (message) => message.role !== "system",
+    );
+    const finalMessage = [...data.messages]
+      .reverse()
+      .find((message) => message.role === "assistant" && message.content);
+    if (!activeAssistantItem && finalMessage) {
+      appendMessage("assistant", finalMessage.content, finalMessage.thinking);
     }
-    if (streamedContent || streamedThinking) {
-      state.conversation.push({
-        role: "assistant",
-        content: streamedContent,
-        thinking: streamedThinking || undefined,
-      });
-      saveState();
-    }
-    activeRequestId = null;
-    activeAssistantItem = null;
-    streamedContent = "";
-    streamedThinking = "";
-    messageInput.focus();
+    saveState();
+    finishActiveRequest();
+  } else if (data.type === "agentHistory") {
+    if (data.requestId !== activeRequestId) {return;}
+    state.agentConversation = data.messages.filter(
+      (message) => message.role !== "system",
+    );
+    saveState();
   } else if (data.type === "chatError") {
-    if (data.requestId !== activeRequestId) {
-      return;
-    }
+    if (data.requestId !== activeRequestId) {return;}
     appendMessage("assistant", `Error: ${data.message}`);
-    activeRequestId = null;
-    activeAssistantItem = null;
-    streamedContent = "";
-    streamedThinking = "";
+    finishActiveRequest();
   } else if (data.type === "chatCancelled") {
-    if (data.requestId !== activeRequestId) {
-      return;
-    }
+    if (data.requestId !== activeRequestId) {return;}
     appendMessage("assistant", "Generation cancelled.");
-    activeRequestId = null;
-    activeAssistantItem = null;
-    streamedContent = "";
-    streamedThinking = "";
+    finishActiveRequest();
+  } else if (data.type === "agentStatus") {
+    if (data.status.requestId !== activeRequestId) {return;}
+    agentStatus.hidden = false;
+    agentStatus.textContent =
+      `${data.status.operation}: ${data.status.toolName} · ${data.status.targetPath} · ` +
+      `iteration ${data.status.iteration}`;
+  } else if (data.type === "toolApproval") {
+    if (data.approval.requestId !== activeRequestId) {return;}
+    activeApproval = data.approval;
+    approvalOperation.textContent =
+      `${data.approval.operation} requested by ${data.approval.toolName}`;
+    approvalPath.textContent = data.approval.targetPath;
+    approvalDiff.textContent = data.approval.diff;
+    approvalPanel.hidden = false;
+    approveButton.disabled = false;
+    rejectButton.disabled = false;
+  } else if (data.type === "toolResult") {
+    if (data.requestId !== activeRequestId) {return;}
+    const outcome =
+      data.approved === null
+        ? "completed"
+        : data.approved
+          ? "approved"
+          : "rejected / no changes";
+    appendMessage(
+      "tool",
+      `${data.targetPath} · ${outcome}\n${data.result}`,
+      "",
+      data.toolName,
+    );
   } else if (data.type === "requestInspector") {
-    if (data.requestId === activeRequestId) {
-      const payload = data.payload as ChatPayload;
-      inspectorContent.textContent = JSON.stringify(
-        {
-          ...payload,
-          messageCount: payload.messages.length,
-        },
-        null,
-        2,
-      );
-    }
+    if (data.requestId !== activeRequestId) {return;}
+    inspectorContent.textContent = JSON.stringify(data.request, null, 2);
   }
   updateControls();
 });
 
+function finishActiveRequest(): void {
+  activeRequestId = null;
+  activeAssistantItem = null;
+  activeApproval = null;
+  streamedContent = "";
+  streamedThinking = "";
+  approvalPanel.hidden = true;
+  agentStatus.hidden = true;
+  messageInput.focus();
+}
+
 function createRequestId(): string {
-  if (typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return crypto.randomUUID();
 }
 
 function readNumber(
   input: HTMLInputElement,
   minimum: number,
   maximum: number,
+  integer = false,
 ): number | undefined {
-  if (!input.value.trim()) {
-    return undefined;
-  }
+  if (!input.value.trim()) {return undefined;}
   const value = Number(input.value);
-  if (!Number.isFinite(value) || value < minimum || value > maximum) {
+  if (
+    !Number.isFinite(value) ||
+    value < minimum ||
+    value > maximum ||
+    (integer && !Number.isInteger(value))
+  ) {
     return undefined;
   }
   return value;
 }
 
-messageInput.addEventListener("input", () => {
-  updateControls();
-});
+function submitApproval(approved: boolean): void {
+  if (!activeApproval) {return;}
+  vscode.postMessage({
+    type: "approveTool",
+    approvalId: activeApproval.approvalId,
+    approved,
+  } satisfies WebviewRequest);
+  approvalPanel.hidden = true;
+  approveButton.disabled = true;
+  rejectButton.disabled = true;
+  agentStatus.textContent = approved
+    ? "Approval granted; applying change..."
+    : "Change rejected.";
+  activeApproval = null;
+}
 
+messageInput.addEventListener("input", updateControls);
 messageInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
-    if (!sendButton.disabled) {
-      chatForm.requestSubmit();
-    }
+    if (!sendButton.disabled) {chatForm.requestSubmit();}
   }
 });
 
@@ -378,19 +551,23 @@ modelSelect.addEventListener("change", () => {
   updateControls();
 });
 
+modeSelect.addEventListener("change", () => {
+  state.mode = modeSelect.value === "agent" ? "agent" : "chat";
+  activeMode = state.mode;
+  saveState();
+  updateControls();
+});
+
 refreshButton.addEventListener("click", () => {
-  const request: WebviewRequest = { type: "getModels" };
-  vscode.postMessage(request);
+  vscode.postMessage({ type: "getModels" } satisfies WebviewRequest);
 });
 
 stopButton.addEventListener("click", () => {
-  if (activeRequestId) {
-    const request: WebviewRequest = {
-      type: "cancel",
-      requestId: activeRequestId,
-    };
-    vscode.postMessage(request);
-  }
+  if (!activeRequestId) {return;}
+  vscode.postMessage({
+    type: "cancel",
+    requestId: activeRequestId,
+  } satisfies WebviewRequest);
 });
 
 newConversationButton.addEventListener("click", () => {
@@ -400,35 +577,40 @@ newConversationButton.addEventListener("click", () => {
       requestId: activeRequestId,
     } satisfies WebviewRequest);
   }
-  state.conversation = [];
+  state.chatConversation = [];
+  state.agentConversation = [];
   saveState();
   messageList.replaceChildren();
-  activeRequestId = null;
-  activeAssistantItem = null;
-  streamedContent = "";
-  streamedThinking = "";
+  finishActiveRequest();
   vscode.postMessage({ type: "newConversation" } satisfies WebviewRequest);
-  setStatus(status === "generating" ? "ready" : status);
-  messageInput.focus();
 });
 
+approveButton.addEventListener("click", () => submitApproval(true));
+rejectButton.addEventListener("click", () => submitApproval(false));
+
 contextLength.addEventListener("change", () => {
-  const value = readNumber(contextLength, 256, 131072);
+  const value = readNumber(contextLength, 256, 131072, true);
   if (value !== undefined) {
     state.numCtx = value;
     saveState();
+  } else {
+    contextLength.value = String(state.numCtx);
   }
 });
 
 temperatureInput.addEventListener("change", () => {
-  const value = readNumber(temperatureInput, 0, 2);
-  state.temperature = value;
+  state.temperature = readNumber(temperatureInput, 0, 2);
   saveState();
 });
 
 maxOutput.addEventListener("change", () => {
-  const value = readNumber(maxOutput, 1, 131072);
-  state.numPredict = value;
+  state.numPredict = readNumber(maxOutput, 1, 131072, true);
+  saveState();
+});
+
+maxIterations.addEventListener("change", () => {
+  state.maxIterations = readNumber(maxIterations, 1, 16, true) ?? 8;
+  maxIterations.value = String(state.maxIterations);
   saveState();
 });
 
@@ -461,60 +643,94 @@ chatForm.addEventListener("submit", (event) => {
   ) {
     return;
   }
-
   const text = messageInput.value.trim();
-  if (!text) {
-    return;
-  }
+  if (!text) {return;}
 
-  state.conversation.push({ role: "user", content: text });
-  appendMessage("user", text);
-  saveState();
-  messageInput.value = "";
-
-  const messages: ConversationMessage[] = [];
-  if (state.systemPrompt.trim()) {
-    messages.push({ role: "system", content: state.systemPrompt.trim() });
-  }
-  if (state.historyEnabled) {
-    for (const message of state.conversation) {
-      messages.push({
-        role: message.role,
-        content: message.content,
-      });
-    }
-  } else {
-    messages.push({ role: "user", content: text });
-  }
-
-  const payload: ChatPayload = {
-    model: modelSelect.value,
-    messages,
-    stream: true,
-    options: {
-      num_ctx: state.numCtx,
-      ...(state.temperature !== undefined
-        ? { temperature: state.temperature }
-        : {}),
-      ...(state.numPredict !== undefined
-        ? { num_predict: state.numPredict }
-        : {}),
-      ...(state.reasoningEffort !== undefined
-        ? { think: state.reasoningEffort }
-        : {}),
-    },
-  };
-
-  activeRequestId = createRequestId();
+  activeMode = modeSelect.value === "agent" ? "agent" : "chat";
+  const requestId = createRequestId();
+  activeRequestId = requestId;
   streamedContent = "";
   streamedThinking = "";
   activeAssistantItem = null;
-  vscode.postMessage({
-    type: "chat",
-    requestId: activeRequestId,
-    payload,
-  } satisfies WebviewRequest);
+  messageInput.value = "";
   setStatus("generating");
+  saveState();
+
+  if (activeMode === "chat") {
+    state.chatConversation.push({ role: "user", content: text });
+    appendMessage("user", text);
+    const messages: ConversationMessage[] = [];
+    if (state.systemPrompt.trim()) {
+      messages.push({ role: "system", content: state.systemPrompt.trim() });
+    }
+    messages.push(
+      ...(state.historyEnabled
+        ? state.chatConversation.map((message) => ({
+            role: message.role,
+            content: message.content,
+          }))
+        : [{ role: "user" as const, content: text }]),
+    );
+    const payload: ChatPayload = {
+      model: modelSelect.value,
+      messages,
+      stream: true,
+      options: {
+        num_ctx: state.numCtx,
+        ...(state.temperature !== undefined
+          ? { temperature: state.temperature }
+          : {}),
+        ...(state.numPredict !== undefined
+          ? { num_predict: state.numPredict }
+          : {}),
+        ...(state.reasoningEffort !== undefined
+          ? { think: state.reasoningEffort }
+          : {}),
+      },
+    };
+    saveState();
+    vscode.postMessage({
+      type: "chat",
+      requestId,
+      payload,
+    } satisfies WebviewRequest);
+  } else {
+    state.agentConversation.push({ role: "user", content: text });
+    appendMessage("user", text);
+    const messages: AgentMessage[] = [];
+    if (state.systemPrompt.trim()) {
+      messages.push({ role: "system", content: state.systemPrompt.trim() });
+    }
+    messages.push(
+      ...(state.historyEnabled
+        ? state.agentConversation
+        : [{ role: "user" as const, content: text }]),
+    );
+    const payload: AgentPayload = {
+      model: modelSelect.value,
+      messages,
+      stream: true,
+      options: {
+        num_ctx: state.numCtx,
+        ...(state.temperature !== undefined
+          ? { temperature: state.temperature }
+          : {}),
+        ...(state.numPredict !== undefined
+          ? { num_predict: state.numPredict }
+          : {}),
+        ...(state.reasoningEffort !== undefined
+          ? { think: state.reasoningEffort }
+          : {}),
+      },
+      maxIterations: state.maxIterations,
+    };
+    saveState();
+    vscode.postMessage({
+      type: "agent",
+      requestId,
+      payload,
+    } satisfies WebviewRequest);
+  }
 });
 
 vscode.postMessage({ type: "getModels" } satisfies WebviewRequest);

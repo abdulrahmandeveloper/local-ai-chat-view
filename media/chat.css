@@ -38,6 +38,10 @@ h1 {
   font-size: 12px;
 }
 
+.chat__header > select {
+  margin-bottom: 8px;
+}
+
 .model-row,
 .header-actions,
 .composer-actions {
@@ -144,6 +148,20 @@ select {
   );
 }
 
+.message--tool {
+  align-self: stretch;
+  max-width: 100%;
+  border: 1px solid var(--vscode-panel-border);
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
+}
+
+.message--tool strong {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--vscode-foreground);
+}
+
 .message__reasoning {
   margin-bottom: 6px;
   font-size: 12px;
@@ -200,6 +218,10 @@ textarea {
   font-size: 12px;
 }
 
+#iterations-setting[hidden] {
+  display: none;
+}
+
 .settings-grid input[type="number"],
 .settings-grid textarea,
 .settings-grid select {
@@ -240,6 +262,54 @@ textarea {
 .message-count {
   color: var(--vscode-descriptionForeground);
   font-size: 12px;
+}
+
+.agent-status {
+  margin-top: 6px;
+  padding: 6px;
+  border-left: 2px solid var(--vscode-focusBorder);
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.approval {
+  flex-shrink: 0;
+  margin: 0 12px 8px;
+  padding: 8px;
+  border: 1px solid var(--vscode-editorWarning-foreground);
+  border-radius: 3px;
+  background: var(--vscode-editor-background);
+}
+
+.approval > * {
+  display: block;
+  margin-bottom: 6px;
+}
+
+.approval code {
+  overflow-wrap: anywhere;
+}
+
+.approval pre {
+  max-height: 220px;
+  overflow: auto;
+  padding: 6px;
+  margin: 6px 0;
+  color: var(--vscode-editor-foreground);
+  background: var(--vscode-textCodeBlock-background);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+}
+
+.approval-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.approval-actions button {
+  margin-top: 0;
 }
 
 textarea:focus,
