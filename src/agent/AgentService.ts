@@ -8,7 +8,10 @@ import {
 } from "../chat/types";
 import { OllamaInferenceStats, OllamaService } from "../service/ollama-service";
 import { ApprovalHandler, ToolRegistry } from "./ToolRegistry";
-import { selectAgentContext } from "./contextBudget";
+import {
+  compressToolResultMessages,
+  selectAgentContext,
+} from "./contextBudget";
 
 export interface AgentRunCallbacks {
   onChunk(content: string, thinking: string): void;
@@ -34,6 +37,8 @@ export interface AgentRunResult {
 export interface AgentRunOptions {
   excludePriorToolHistory?: boolean;
   resolveMessage?: (message: AgentMessage) => Promise<OllamaAgentMessage>;
+  contextPrefix?: AgentMessage[];
+  reservedOutputTokens?: number;
 }
 
 const AGENT_SYSTEM_PROMPT =
@@ -42,17 +47,26 @@ const MAX_SYSTEM_PROMPT_WORDS = 150;
 
 export class AgentService {
   static readonly defaultMaxIterations = 8;
+  static readonly builtInSystemPrompt = AGENT_SYSTEM_PROMPT;
 
   constructor(
     private readonly ollama: OllamaService,
     private readonly tools: ToolRegistry,
   ) {}
 
+  public get toolDefinitions() {
+    return this.tools.definitions;
+  }
+
   validateContext(
     request: AgentPayload,
     excludePriorToolHistory = false,
+    contextPrefix: AgentMessage[] = [],
+    reservedOutputTokens?: number,
   ): AgentMessage[] {
-    const userSystem = request.messages.filter((message) => message.role === "system");
+    const userSystem = request.messages.filter(
+      (message) => message.role === "system",
+    );
     const systemWordCount = [
       AGENT_SYSTEM_PROMPT,
       ...userSystem.map((message) => message.content),
@@ -66,17 +80,21 @@ export class AgentService {
         `The Agent system prompt must not exceed ${MAX_SYSTEM_PROMPT_WORDS} words, including the built-in prompt.`,
       );
     }
-    const dialogue = request.messages.filter((message) => message.role !== "system");
+    const dialogue = request.messages.filter(
+      (message) => message.role !== "system",
+    );
     return selectAgentContext(
       [
         { role: "system", content: AGENT_SYSTEM_PROMPT },
         ...userSystem,
-        ...dialogue,
+        ...compressToolResultMessages(dialogue),
       ],
       request.options,
       AGENT_SYSTEM_PROMPT,
       this.tools.definitions,
       excludePriorToolHistory,
+      reservedOutputTokens,
+      contextPrefix,
     );
   }
 
@@ -88,7 +106,10 @@ export class AgentService {
   ): Promise<AgentRunResult> {
     const maxIterations = Math.max(
       1,
-      Math.min(16, Math.floor(request.maxIterations || AgentService.defaultMaxIterations)),
+      Math.min(
+        16,
+        Math.floor(request.maxIterations || AgentService.defaultMaxIterations),
+      ),
     );
     const conversation = request.messages.map((message) => ({
       ...message,
@@ -115,7 +136,9 @@ export class AgentService {
         `The Agent system prompt must not exceed ${MAX_SYSTEM_PROMPT_WORDS} words, including the built-in prompt.`,
       );
     }
-    const dialogue = conversation.filter((message) => message.role !== "system");
+    const dialogue = conversation.filter(
+      (message) => message.role !== "system",
+    );
     const messages = [...systemMessages, ...userSystem, ...dialogue];
     const seenCalls = new Set<string>();
 
@@ -127,10 +150,13 @@ export class AgentService {
         AGENT_SYSTEM_PROMPT,
         this.tools.definitions,
         runOptions.excludePriorToolHistory,
+        runOptions.reservedOutputTokens,
+        runOptions.contextPrefix,
       );
+      const compressedMessages = compressToolResultMessages(contextMessages);
       const resolvedMessages = runOptions.resolveMessage
-        ? await Promise.all(contextMessages.map(runOptions.resolveMessage))
-        : contextMessages;
+        ? await Promise.all(compressedMessages.map(runOptions.resolveMessage))
+        : compressedMessages;
       const payload = {
         model: request.model,
         messages: [
@@ -239,7 +265,7 @@ export class AgentService {
 
   private targetPath(call: ToolCall): string {
     const args = call.function.arguments;
-    const value = args.path ?? args.pattern;
+    const value = args.path ?? args.pattern ?? args.filePattern;
     return typeof value === "string" ? value : "(invalid path)";
   }
 
@@ -257,6 +283,8 @@ export class AgentService {
         return "Directory listing";
       case "search_files":
         return "File search";
+      case "search_code":
+        return "Code search";
       default:
         return "Unknown tool operation";
     }

@@ -12,6 +12,7 @@ import {
   ChatPreferences,
   ChatSessionSummary,
   ChatStatus,
+  ContextMemory,
   ConversationMessage,
   ExtensionResponse,
   InferenceMetrics,
@@ -52,7 +53,10 @@ interface MentionOption {
   label: string;
   description: string;
   action:
-    | { type: "workspace"; candidate: { path: string; kind: "file" | "folder" } }
+    | {
+        type: "workspace";
+        candidate: { path: string; kind: "file" | "folder" };
+      }
     | { type: "editor" }
     | { type: "selection" };
 }
@@ -88,6 +92,9 @@ let activeApproval: PendingToolApproval | null = null;
 let streamedContent = "";
 let streamedThinking = "";
 let activeInspector: InspectorSnapshot | undefined;
+let currentContextMemory: ContextMemory | undefined;
+let currentWorkspaceUri: string | undefined;
+let contextCompactionRunning = false;
 let activeInspectorRequestId: string | null = null;
 let streamRenderFrame: number | null = null;
 let sessions: ChatSessionSummary[] = [];
@@ -116,8 +123,9 @@ const sendButton = requiredElement<HTMLButtonElement>("send-button");
 const sendButtonIcon = requiredSvgElement("send-button-icon");
 const refreshButton = requiredElement<HTMLButtonElement>("refresh-button");
 const modelMenu = requiredElement<HTMLDetailsElement>("model-menu");
-const newConversationButton =
-  requiredElement<HTMLButtonElement>("new-conversation-button");
+const newConversationButton = requiredElement<HTMLButtonElement>(
+  "new-conversation-button",
+);
 const sessionsToggle = requiredElement<HTMLButtonElement>("sessions-toggle");
 const sessionsPanel = requiredElement<HTMLDetailsElement>("sessions-panel");
 const sessionsClose = requiredElement<HTMLButtonElement>("sessions-close");
@@ -128,87 +136,121 @@ const sessionSearch = requiredElement<HTMLInputElement>("session-search");
 const sessionEmpty = requiredElement<HTMLParagraphElement>("session-empty");
 const sessionReadOnlyBanner =
   requiredElement<HTMLParagraphElement>("session-read-only");
-const sessionRenameDialog =
-  requiredElement<HTMLDialogElement>("session-rename-dialog");
-const sessionRenameInput =
-  requiredElement<HTMLInputElement>("session-rename-input");
+const sessionRenameDialog = requiredElement<HTMLDialogElement>(
+  "session-rename-dialog",
+);
+const sessionRenameInput = requiredElement<HTMLInputElement>(
+  "session-rename-input",
+);
 const settingsToggle = requiredElement<HTMLButtonElement>("settings-toggle");
 const inspectorToggle = requiredElement<HTMLButtonElement>("inspector-toggle");
 const settingsPanel = requiredElement<HTMLDetailsElement>("settings-panel");
 const inspectorPanel = requiredElement<HTMLDetailsElement>("inspector");
 const settingsClose = requiredElement<HTMLButtonElement>("settings-close");
-const settingsInferenceTab =
-  requiredElement<HTMLButtonElement>("settings-tab-inference");
-const settingsStorageTab =
-  requiredElement<HTMLButtonElement>("settings-tab-storage");
+const settingsInferenceTab = requiredElement<HTMLButtonElement>(
+  "settings-tab-inference",
+);
+const settingsStorageTab = requiredElement<HTMLButtonElement>(
+  "settings-tab-storage",
+);
 const settingsInferencePanel =
   requiredElement<HTMLElement>("settings-inference");
-const settingsStoragePanel =
-  requiredElement<HTMLElement>("settings-storage");
+const settingsStoragePanel = requiredElement<HTMLElement>("settings-storage");
 const inspectorClose = requiredElement<HTMLButtonElement>("inspector-close");
-const connectionStatus =
-  requiredElement<HTMLDivElement>("connection-status");
-const executionStatus =
-  requiredElement<HTMLLIElement>("execution-status");
-const executionState =
-  requiredElement<HTMLSpanElement>("execution-state");
+const connectionStatus = requiredElement<HTMLDivElement>("connection-status");
+const executionStatus = requiredElement<HTMLLIElement>("execution-status");
+const executionState = requiredElement<HTMLSpanElement>("execution-state");
 const agentStatus = requiredElement<HTMLSpanElement>("agent-status");
 const contextLength = requiredElement<HTMLInputElement>("context-length");
 const temperatureInput = requiredElement<HTMLInputElement>("temperature");
 const maxOutput = requiredElement<HTMLInputElement>("max-output");
 const maxIterations = requiredElement<HTMLInputElement>("max-iterations");
+const autoCompactContext = requiredElement<HTMLInputElement>(
+  "auto-compact-context",
+);
+const compactionThreshold = requiredElement<HTMLInputElement>(
+  "context-compaction-threshold",
+);
+const reservedOutputTokens = requiredElement<HTMLInputElement>(
+  "reserved-output-tokens",
+);
+const summaryTokenBudget = requiredElement<HTMLInputElement>(
+  "summary-token-budget",
+);
 const iterationsSetting =
   requiredElement<HTMLLabelElement>("iterations-setting");
-const reasoningEffort =
-  requiredElement<HTMLSelectElement>("reasoning-effort");
+const reasoningEffort = requiredElement<HTMLSelectElement>("reasoning-effort");
 const systemPrompt = requiredElement<HTMLTextAreaElement>("system-prompt");
-const historyEnabled =
-  requiredElement<HTMLInputElement>("history-enabled");
-const storageModeDefault =
-  requiredElement<HTMLInputElement>("storage-mode-default");
-const storageModeCustom =
-  requiredElement<HTMLInputElement>("storage-mode-custom");
-const storageCustomFields =
-  requiredElement<HTMLDivElement>("storage-custom-fields");
+const historyEnabled = requiredElement<HTMLInputElement>("history-enabled");
+const storageModeDefault = requiredElement<HTMLInputElement>(
+  "storage-mode-default",
+);
+const storageModeCustom = requiredElement<HTMLInputElement>(
+  "storage-mode-custom",
+);
+const storageCustomFields = requiredElement<HTMLDivElement>(
+  "storage-custom-fields",
+);
 const storageCurrent = requiredElement<HTMLElement>("storage-current");
-const storageAvailability =
-  requiredElement<HTMLParagraphElement>("storage-availability");
+const storageAvailability = requiredElement<HTMLParagraphElement>(
+  "storage-availability",
+);
 const storageStatus = requiredElement<HTMLParagraphElement>("storage-status");
 const storagePath = requiredElement<HTMLInputElement>("storage-path");
 const storageBrowse = requiredElement<HTMLButtonElement>("storage-browse");
 const storageChange = requiredElement<HTMLButtonElement>("storage-change");
 const storageOpen = requiredElement<HTMLButtonElement>("storage-open");
 const storageReset = requiredElement<HTMLButtonElement>("storage-reset");
-const storageOperationStatus =
-  requiredElement<HTMLDivElement>("storage-operation-status");
-const inspectorContent =
-  requiredElement<HTMLPreElement>("inspector-content");
-const inspectorMetrics =
-  requiredElement<HTMLPreElement>("inspector-metrics");
-const inspectorTimeline =
-  requiredElement<HTMLPreElement>("inspector-timeline");
+const storageOperationStatus = requiredElement<HTMLDivElement>(
+  "storage-operation-status",
+);
+const inspectorContent = requiredElement<HTMLPreElement>("inspector-content");
+const inspectorMetrics = requiredElement<HTMLPreElement>("inspector-metrics");
+const inspectorTimeline = requiredElement<HTMLPreElement>("inspector-timeline");
+const contextAllocation = requiredElement<HTMLPreElement>("context-allocation");
+const contextMemoryStatus = requiredElement<HTMLParagraphElement>(
+  "context-memory-status",
+);
+const contextSummaryDetails = requiredElement<HTMLDetailsElement>(
+  "context-summary-details",
+);
+const contextSummaryText = requiredElement<HTMLPreElement>(
+  "context-summary-text",
+);
+const compactContextButton = requiredElement<HTMLButtonElement>(
+  "compact-context-button",
+);
+const clearContextSummaryButton = requiredElement<HTMLButtonElement>(
+  "clear-context-summary-button",
+);
 const approvalPanel = requiredElement<HTMLElement>("approval-panel");
-const approvalOperation =
-  requiredElement<HTMLDivElement>("approval-operation");
+const approvalOperation = requiredElement<HTMLDivElement>("approval-operation");
 const approvalPath = requiredElement<HTMLElement>("approval-path");
 const approvalDiff = requiredElement<HTMLPreElement>("approval-diff");
 const approveButton = requiredElement<HTMLButtonElement>("approve-button");
 const rejectButton = requiredElement<HTMLButtonElement>("reject-button");
 const attachmentMenu = requiredElement<HTMLDetailsElement>("attachment-menu");
-const pendingAttachmentsElement =
-  requiredElement<HTMLDivElement>("pending-attachments");
-const attachmentFeedback =
-  requiredElement<HTMLDivElement>("attachment-feedback");
-const contextEstimate =
-  requiredElement<HTMLSpanElement>("context-estimate");
+const pendingAttachmentsElement = requiredElement<HTMLDivElement>(
+  "pending-attachments",
+);
+const attachmentFeedback = requiredElement<HTMLDivElement>(
+  "attachment-feedback",
+);
+const contextEstimate = requiredElement<HTMLSpanElement>("context-estimate");
 const mentionMenu = requiredElement<HTMLDivElement>("mention-menu");
 const modelCapabilitiesElement =
   requiredElement<HTMLDivElement>("model-capabilities");
 
 contextLength.value = String(state.numCtx);
-temperatureInput.value = state.temperature === undefined ? "" : String(state.temperature);
-maxOutput.value = state.numPredict === undefined ? "" : String(state.numPredict);
+temperatureInput.value =
+  state.temperature === undefined ? "" : String(state.temperature);
+maxOutput.value =
+  state.numPredict === undefined ? "" : String(state.numPredict);
 maxIterations.value = String(state.maxIterations);
+autoCompactContext.checked = state.autoCompactContext !== false;
+compactionThreshold.value = String(state.contextCompactionThreshold ?? 85);
+reservedOutputTokens.value = String(state.reservedOutputTokens ?? 512);
+summaryTokenBudget.value = String(state.summaryTokenBudget ?? 256);
 reasoningEffort.value = state.reasoningEffort ?? "";
 systemPrompt.value = state.systemPrompt;
 historyEnabled.checked = state.historyEnabled;
@@ -237,7 +279,9 @@ function isAgentMessage(value: unknown): value is AgentMessage {
   ) {
     return false;
   }
-  if (value.tool_calls === undefined) {return true;}
+  if (value.tool_calls === undefined) {
+    return true;
+  }
   return (
     Array.isArray(value.tool_calls) &&
     value.tool_calls.every(
@@ -280,7 +324,9 @@ function isModelCapabilities(value: unknown): value is ModelCapabilities {
 
 function requiredElement<T extends HTMLElement>(id: string): T {
   const element = document.getElementById(id);
-  if (!element) {throw new Error(`Missing required chat element: ${id}`);}
+  if (!element) {
+    throw new Error(`Missing required chat element: ${id}`);
+  }
   return element as T;
 }
 
@@ -293,17 +339,25 @@ function requiredSvgElement(id: string): SVGSVGElement {
 }
 
 function saveState(): void {
-  if (sessionReadOnly) {return;}
+  if (sessionReadOnly) {
+    return;
+  }
   const preferences: ChatPreferences = {
     ...(state.selectedModel ? { selectedModel: state.selectedModel } : {}),
     mode: state.mode,
     systemPrompt: state.systemPrompt,
     numCtx: state.numCtx,
-    ...(state.temperature === undefined ? {} : { temperature: state.temperature }),
+    ...(state.temperature === undefined
+      ? {}
+      : { temperature: state.temperature }),
     ...(state.numPredict === undefined ? {} : { numPredict: state.numPredict }),
     ...(state.reasoningEffort === undefined
       ? {}
       : { reasoningEffort: state.reasoningEffort }),
+    autoCompactContext: state.autoCompactContext !== false,
+    contextCompactionThreshold: state.contextCompactionThreshold ?? 85,
+    reservedOutputTokens: state.reservedOutputTokens ?? 512,
+    summaryTokenBudget: state.summaryTokenBudget ?? 256,
     historyEnabled: state.historyEnabled,
     maxIterations: state.maxIterations,
   };
@@ -316,8 +370,11 @@ function saveState(): void {
 function setStatus(nextStatus: ChatStatus, message?: string): void {
   status = nextStatus;
   connectionStatus.className = `status status--${nextStatus}`;
-  if (message) {connectionStatus.title = message;}
-  else {connectionStatus.removeAttribute("title");}
+  if (message) {
+    connectionStatus.title = message;
+  } else {
+    connectionStatus.removeAttribute("title");
+  }
   const labels: Record<ChatStatus, string> = {
     connecting: "Connecting to Ollama...",
     disconnected: "Ollama is not available",
@@ -336,6 +393,20 @@ function showSessionError(message: string): void {
   connectionStatus.textContent = message;
   connectionStatus.title = message;
   updateControls();
+}
+
+function hasCurrentContextSummary(): boolean {
+  if (!currentContextMemory) {
+    return false;
+  }
+
+  if (state.mode === "chat") {
+    return Boolean(currentContextMemory.chat?.text?.trim());
+  }
+
+  return currentContextMemory.agent.some((summary) =>
+    Boolean(summary.text?.trim()),
+  );
 }
 
 function updateControls(): void {
@@ -357,10 +428,12 @@ function updateControls(): void {
   );
   if (imageCapabilityMissing) {
     contextEstimate.textContent += " · Vision support unconfirmed";
-    contextEstimate.title = "Image requests require a model confirmed to support vision by Ollama /api/show.";
+    contextEstimate.title =
+      "Image requests require a model confirmed to support vision by Ollama /api/show.";
   } else if (agentToolsUnsupported) {
     contextEstimate.textContent += " · Tool calling unsupported";
-    contextEstimate.title = "Agent mode requires a model that supports tool calling.";
+    contextEstimate.title =
+      "Agent mode requires a model that supports tool calling.";
   }
   messageInput.disabled = readOnly;
   modelSelect.disabled = requestBusy || readOnly;
@@ -370,9 +443,20 @@ function updateControls(): void {
   temperatureInput.disabled = requestBusy || readOnly;
   maxOutput.disabled = requestBusy || readOnly;
   maxIterations.disabled = requestBusy || readOnly;
+  autoCompactContext.disabled = requestBusy || readOnly;
+  compactionThreshold.disabled = requestBusy || readOnly;
+  reservedOutputTokens.disabled = requestBusy || readOnly;
+  summaryTokenBudget.disabled = requestBusy || readOnly;
   reasoningEffort.disabled = requestBusy || readOnly;
   systemPrompt.disabled = requestBusy || readOnly;
   historyEnabled.disabled = requestBusy || readOnly;
+  compactContextButton.disabled =
+    requestBusy || contextCompactionRunning || readOnly;
+  clearContextSummaryButton.disabled =
+    requestBusy ||
+    contextCompactionRunning ||
+    readOnly ||
+    !hasCurrentContextSummary();
   const storageBusy = generating || storageOperationPending;
   const draftMode = sessionStorageDraft.mode;
   storageChange.disabled =
@@ -391,7 +475,10 @@ function updateControls(): void {
   storagePath.disabled = storageBusy || draftMode !== "custom";
   storageModeDefault.disabled = storageBusy;
   storageModeCustom.disabled = storageBusy;
-  storageOperationStatus.setAttribute("aria-busy", String(storageOperationPending));
+  storageOperationStatus.setAttribute(
+    "aria-busy",
+    String(storageOperationPending),
+  );
   sessionReadOnlyBanner.hidden = !readOnly;
   iterationsSetting.hidden = modeSelect.value !== "agent";
   sendButton.disabled = generating
@@ -399,7 +486,8 @@ function updateControls(): void {
     : readOnly ||
       status !== "ready" ||
       !hasModel ||
-      (messageInput.value.trim().length === 0 && pendingAttachments.length === 0) ||
+      (messageInput.value.trim().length === 0 &&
+        pendingAttachments.length === 0) ||
       contextOverBudget ||
       imageCapabilityMissing ||
       agentToolsUnsupported;
@@ -410,7 +498,10 @@ function updateControls(): void {
     : modeSelect.value === "agent"
       ? "Run agent"
       : "Send message";
-  const iconPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  const iconPath = document.createElementNS(
+    "http://www.w3.org/2000/svg",
+    "path",
+  );
   iconPath.setAttribute(
     "d",
     generating ? "M7 7h10v10H7z" : "M12 19V5M5 12l7-7 7 7",
@@ -442,10 +533,15 @@ function renderSessionStorageDraft(): void {
 function renderSessionStorage(info: SessionStorageInfo): void {
   activeSessionStorage = info;
   sessionStorageAvailable = info.available;
-  sessionStorageDraft = synchronizeSessionStorageDraft(sessionStorageDraft, info);
+  sessionStorageDraft = synchronizeSessionStorageDraft(
+    sessionStorageDraft,
+    info,
+  );
   storageCurrent.textContent = info.path;
   storageCurrent.title = info.path;
-  storageAvailability.textContent = info.available ? "Available" : "Unavailable";
+  storageAvailability.textContent = info.available
+    ? "Available"
+    : "Unavailable";
   storageAvailability.classList.toggle(
     "storage-availability--error",
     !info.available,
@@ -457,7 +553,10 @@ function renderSessionStorage(info: SessionStorageInfo): void {
     : info.error
       ? `Storage unavailable: ${info.error}`
       : "Storage is unavailable. Retry after the directory or partition is available.";
-  storageStatus.classList.toggle("session-storage__status--error", !info.available);
+  storageStatus.classList.toggle(
+    "session-storage__status--error",
+    !info.available,
+  );
   renderSessionStorageDraft();
 }
 
@@ -469,8 +568,7 @@ function renderStorageOperation(
   storageOperationPending = state === "started" || state === "progress";
   storageOperationStatus.hidden = !message && state !== "started";
   storageOperationStatus.textContent =
-    message ??
-    (state === "started" ? "Applying storage changes…" : "");
+    message ?? (state === "started" ? "Applying storage changes…" : "");
   storageOperationStatus.className = "storage-operation-status";
   if (state === "failed") {
     storageOperationStatus.classList.add("storage-operation-status--error");
@@ -494,9 +592,10 @@ function renderSessions(): void {
     session.title.toLocaleLowerCase().includes(query),
   );
   sessionEmpty.hidden = filtered.length > 0;
-  sessionEmpty.textContent = allSessions.length === 0 && !query
-    ? "No conversations yet."
-    : "No conversations match your search.";
+  sessionEmpty.textContent =
+    allSessions.length === 0 && !query
+      ? "No conversations yet."
+      : "No conversations match your search.";
   const groups = new Map<string, ChatSessionSummary[]>();
   const groupOrder = ["Today", "Yesterday", "Previous 7 days", "Older"];
   for (const session of filtered) {
@@ -507,7 +606,9 @@ function renderSessions(): void {
   }
   for (const group of groupOrder) {
     const entries = groups.get(group);
-    if (!entries || entries.length === 0) {continue;}
+    if (!entries || entries.length === 0) {
+      continue;
+    }
     const headingItem = document.createElement("li");
     const heading = document.createElement("h3");
     heading.className = "session-group-heading";
@@ -530,11 +631,17 @@ function renderSessions(): void {
         button.setAttribute("aria-current", "page");
       }
 
-      const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      const icon = document.createElementNS(
+        "http://www.w3.org/2000/svg",
+        "svg",
+      );
       icon.setAttribute("viewBox", "0 0 24 24");
       icon.setAttribute("aria-hidden", "true");
       icon.classList.add("session-entry__icon");
-      const iconPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      const iconPath = document.createElementNS(
+        "http://www.w3.org/2000/svg",
+        "path",
+      );
       iconPath.setAttribute("d", "M4 5h16v14H4zM8 9h8M8 13h5");
       icon.append(iconPath);
 
@@ -548,10 +655,13 @@ function renderSessions(): void {
       const time = document.createElement("time");
       time.className = "session-entry__time";
       time.dateTime = new Date(session.updatedAt).toISOString();
-      time.textContent = new Date(session.updatedAt).toLocaleDateString(undefined, {
-        month: "short",
-        day: "numeric",
-      });
+      time.textContent = new Date(session.updatedAt).toLocaleDateString(
+        undefined,
+        {
+          month: "short",
+          day: "numeric",
+        },
+      );
       meta.append(time);
       if (session.readOnly) {
         const readonly = document.createElement("span");
@@ -562,7 +672,9 @@ function renderSessions(): void {
       body.append(title, meta);
       button.append(icon, body);
       button.addEventListener("click", () => {
-        if (activeRequestId) {return;}
+        if (activeRequestId) {
+          return;
+        }
         vscode.postMessage({
           type: "switchSession",
           sessionId: session.id,
@@ -581,10 +693,18 @@ function sessionDateGroup(updatedAt: number): string {
   today.setHours(0, 0, 0, 0);
   const sessionDay = new Date(date);
   sessionDay.setHours(0, 0, 0, 0);
-  const daysAgo = Math.floor((today.getTime() - sessionDay.getTime()) / 86_400_000);
-  if (daysAgo <= 0) {return "Today";}
-  if (daysAgo === 1) {return "Yesterday";}
-  if (daysAgo < 7) {return "Previous 7 days";}
+  const daysAgo = Math.floor(
+    (today.getTime() - sessionDay.getTime()) / 86_400_000,
+  );
+  if (daysAgo <= 0) {
+    return "Today";
+  }
+  if (daysAgo === 1) {
+    return "Yesterday";
+  }
+  if (daysAgo < 7) {
+    return "Previous 7 days";
+  }
   return "Older";
 }
 
@@ -598,7 +718,10 @@ function createSessionMenu(session: ChatSessionSummary): HTMLDetailsElement {
   icon.setAttribute("viewBox", "0 0 24 24");
   icon.setAttribute("aria-hidden", "true");
   for (const x of [5, 12, 19]) {
-    const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    const dot = document.createElementNS(
+      "http://www.w3.org/2000/svg",
+      "circle",
+    );
     dot.setAttribute("cx", String(x));
     dot.setAttribute("cy", "12");
     dot.setAttribute("r", "1");
@@ -622,7 +745,8 @@ function createSessionMenu(session: ChatSessionSummary): HTMLDetailsElement {
   const remove = document.createElement("button");
   remove.type = "button";
   remove.textContent = "Delete";
-  remove.disabled = Boolean(session.readOnly) ||
+  remove.disabled =
+    Boolean(session.readOnly) ||
     (session.id === currentSessionId &&
       (activeRequestId !== null || status === "generating"));
   remove.addEventListener("click", () => {
@@ -698,7 +822,9 @@ function appendMessage(
       item.append(modelLabel);
     }
   }
-  if (role === "assistant" && thinking) {appendThinking(item, thinking);}
+  if (role === "assistant" && thinking) {
+    appendThinking(item, thinking);
+  }
   if (role === "tool") {
     const details = document.createElement("details");
     details.className = "tool-card";
@@ -755,7 +881,10 @@ function appendMessage(
   return item;
 }
 
-async function copyText(text: string, button: HTMLButtonElement): Promise<void> {
+async function copyText(
+  text: string,
+  button: HTMLButtonElement,
+): Promise<void> {
   const previousTitle = button.title;
   const previousLabel = button.getAttribute("aria-label") ?? "Copy";
   let success = false;
@@ -769,7 +898,9 @@ async function copyText(text: string, button: HTMLButtonElement): Promise<void> 
   button.title = success ? "Copied" : "Clipboard access is unavailable";
   button.setAttribute("aria-label", success ? "Copied" : "Copy failed");
   setTimeout(() => {
-    if (!button.isConnected) {return;}
+    if (!button.isConnected) {
+      return;
+    }
     button.replaceChildren(createIcon("copy"));
     button.title = previousTitle;
     button.setAttribute("aria-label", previousLabel);
@@ -794,13 +925,20 @@ function appendThinking(item: HTMLLIElement, thinking: string): void {
     }
   }
   const pre = details.querySelector<HTMLPreElement>("pre");
-  if (pre) {pre.textContent = thinking;}
+  if (pre) {
+    pre.textContent = thinking;
+  }
 }
 
 function scrollToLatest(): void {
   const nearBottom =
-    messageList.scrollHeight - messageList.scrollTop - messageList.clientHeight < 100;
-  if (nearBottom || activeRequestId) {messageList.scrollTop = messageList.scrollHeight;}
+    messageList.scrollHeight -
+      messageList.scrollTop -
+      messageList.clientHeight <
+    100;
+  if (nearBottom || activeRequestId) {
+    messageList.scrollTop = messageList.scrollHeight;
+  }
 }
 
 function createAttachmentChips(
@@ -816,16 +954,22 @@ function createAttachmentChips(
     if (reference.kind === "image") {
       const previewButton = document.createElement("button");
       previewButton.type = "button";
-      previewButton.className = "attachment-chip__name attachment-chip__name--image";
+      previewButton.className =
+        "attachment-chip__name attachment-chip__name--image";
       previewButton.textContent = `IMG ${reference.name}`;
       previewButton.title = `Preview ${reference.name}`;
-      previewButton.setAttribute("aria-label", `Preview image ${reference.name}`);
+      previewButton.setAttribute(
+        "aria-label",
+        `Preview image ${reference.name}`,
+      );
       previewButton.dataset.attachmentId = reference.id;
       previewButton.addEventListener("click", () => {
         const preview = attachmentPreviews.get(reference.id);
         if (preview) {
           const image = chip.querySelector<HTMLImageElement>("img");
-          if (image) {image.hidden = !image.hidden;}
+          if (image) {
+            image.hidden = !image.hidden;
+          }
           return;
         }
         vscode.postMessage({
@@ -910,20 +1054,32 @@ function renderMentionSuggestions(): void {
       action: { type: "selection" },
     });
   }
-  options.push(...mentionOptions.filter((option) =>
-    option.label.toLowerCase().includes(normalized) ||
-    option.description.toLowerCase().includes(normalized),
-  ));
+  options.push(
+    ...mentionOptions.filter(
+      (option) =>
+        option.label.toLowerCase().includes(normalized) ||
+        option.description.toLowerCase().includes(normalized),
+    ),
+  );
   currentMentionOptions = options.slice(0, 10);
-  mentionSelectedIndex = Math.min(mentionSelectedIndex, currentMentionOptions.length - 1);
+  mentionSelectedIndex = Math.min(
+    mentionSelectedIndex,
+    currentMentionOptions.length - 1,
+  );
   mentionMenu.replaceChildren();
   for (const [index, option] of currentMentionOptions.entries()) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "mention-menu__option";
-    button.classList.toggle("mention-menu__option--active", index === mentionSelectedIndex);
+    button.classList.toggle(
+      "mention-menu__option--active",
+      index === mentionSelectedIndex,
+    );
     button.setAttribute("role", "option");
-    button.setAttribute("aria-selected", String(index === mentionSelectedIndex));
+    button.setAttribute(
+      "aria-selected",
+      String(index === mentionSelectedIndex),
+    );
     const label = document.createElement("span");
     label.className = "mention-menu__label";
     label.textContent = option.label;
@@ -948,12 +1104,18 @@ function updateMentionSearch(): void {
     return;
   }
   mentionStart = cursor - match[1].length - 1;
-  if (mentionQuery !== match[1]) {mentionOptions = [];}
+  if (mentionQuery !== match[1]) {
+    mentionOptions = [];
+  }
   mentionQuery = match[1];
   mentionSelectedIndex = 0;
   renderMentionSuggestions();
-  if (mentionSearchTimer) {clearTimeout(mentionSearchTimer);}
-  if (mentionQuery.length < 2) {return;}
+  if (mentionSearchTimer) {
+    clearTimeout(mentionSearchTimer);
+  }
+  if (mentionQuery.length < 2) {
+    return;
+  }
   const query = mentionQuery;
   mentionSearchTimer = setTimeout(() => {
     mentionSearchTimer = undefined;
@@ -966,10 +1128,13 @@ function updateMentionSearch(): void {
 
 function selectMention(index: number): void {
   const option = currentMentionOptions[index];
-  if (!option || mentionStart < 0) {return;}
+  if (!option || mentionStart < 0) {
+    return;
+  }
   const cursor = messageInput.selectionStart;
   messageInput.value =
-    messageInput.value.slice(0, mentionStart) + messageInput.value.slice(cursor);
+    messageInput.value.slice(0, mentionStart) +
+    messageInput.value.slice(cursor);
   messageInput.setSelectionRange(mentionStart, mentionStart);
   mentionMenu.hidden = true;
   if (option.action.type === "workspace") {
@@ -979,9 +1144,10 @@ function selectMention(index: number): void {
     } satisfies WebviewRequest);
   } else {
     vscode.postMessage({
-      type: option.action.type === "editor"
-        ? "attachActiveEditor"
-        : "attachSelection",
+      type:
+        option.action.type === "editor"
+          ? "attachActiveEditor"
+          : "attachSelection",
     } satisfies WebviewRequest);
   }
   resizeMessageInput();
@@ -1005,8 +1171,7 @@ function updateContextEstimate(): boolean {
   );
   const availableTokens = Math.max(0, state.numCtx - outputReserve);
   const overBudget = estimatedTokens > availableTokens;
-  contextEstimate.textContent =
-    `New turn ~${estimatedTokens.toLocaleString()} / ${availableTokens.toLocaleString()} tokens`;
+  contextEstimate.textContent = `New turn ~${estimatedTokens.toLocaleString()} / ${availableTokens.toLocaleString()} tokens`;
   contextEstimate.title =
     "Approximate estimate for this message and attached context; image use varies by model and dimensions. Older history may be trimmed.";
   contextEstimate.classList.toggle("context-estimate--warning", overBudget);
@@ -1014,7 +1179,9 @@ function updateContextEstimate(): boolean {
 }
 
 function modelCapabilitySummary(): string {
-  if (modelCapabilities.status === "unknown") {return "Capabilities: unknown";}
+  if (modelCapabilities.status === "unknown") {
+    return "Capabilities: unknown";
+  }
   const label = (name: string, value: boolean | undefined): string =>
     `${name} ${value === true ? "yes" : value === false ? "no" : "?"}`;
   return [
@@ -1028,7 +1195,9 @@ function modelCapabilitySummary(): string {
 }
 
 function scheduleStreamRender(): void {
-  if (streamRenderFrame !== null) {return;}
+  if (streamRenderFrame !== null) {
+    return;
+  }
   streamRenderFrame = requestAnimationFrame(() => {
     streamRenderFrame = null;
     renderStreamedAssistant();
@@ -1036,7 +1205,9 @@ function scheduleStreamRender(): void {
 }
 
 function renderStreamedAssistant(): void {
-  if (!streamedContent && !streamedThinking) {return;}
+  if (!streamedContent && !streamedThinking) {
+    return;
+  }
   if (!activeAssistantItem) {
     activeAssistantItem = appendMessage(
       "assistant",
@@ -1046,10 +1217,14 @@ function renderStreamedAssistant(): void {
     return;
   }
   activeAssistantItem.dataset.rawMarkdown = streamedContent;
-  if (streamedThinking) {appendThinking(activeAssistantItem, streamedThinking);}
+  if (streamedThinking) {
+    appendThinking(activeAssistantItem, streamedThinking);
+  }
   const content =
     activeAssistantItem.querySelector<HTMLDivElement>(".message__content");
-  if (content) {renderMarkdown(content, streamedContent, copyText);}
+  if (content) {
+    renderMarkdown(content, streamedContent, copyText);
+  }
   if (latestAssistantCopyButton) {
     latestAssistantCopyButton.disabled = streamedContent.length === 0;
   }
@@ -1063,7 +1238,9 @@ function cancelStreamRender(): void {
 }
 
 function isExtensionResponse(value: unknown): value is ExtensionResponse {
-  if (!isRecord(value) || typeof value.type !== "string") {return false;}
+  if (!isRecord(value) || typeof value.type !== "string") {
+    return false;
+  }
   switch (value.type) {
     case "stateSync":
     case "sessionLoaded":
@@ -1127,7 +1304,9 @@ function isExtensionResponse(value: unknown): value is ExtensionResponse {
         /^[a-f0-9]{32}$/.test(value.attachmentId) &&
         typeof value.dataUri === "string" &&
         value.dataUri.length <= 6 * 1024 * 1024 &&
-        /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(value.dataUri)
+        /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(
+          value.dataUri,
+        )
       );
     case "workspaceAttachmentSuggestions":
       return (
@@ -1142,7 +1321,10 @@ function isExtensionResponse(value: unknown): value is ExtensionResponse {
         )
       );
     case "modelCapabilities":
-      return typeof value.model === "string" && isModelCapabilities(value.capabilities);
+      return (
+        typeof value.model === "string" &&
+        isModelCapabilities(value.capabilities)
+      );
     case "chatChunk":
       return (
         typeof value.requestId === "string" &&
@@ -1165,7 +1347,9 @@ function isExtensionResponse(value: unknown): value is ExtensionResponse {
         value.messages.every(isAgentMessage)
       );
     case "chatError":
-      return typeof value.requestId === "string" && typeof value.message === "string";
+      return (
+        typeof value.requestId === "string" && typeof value.message === "string"
+      );
     case "agentStatus":
       return (
         isRecord(value.status) &&
@@ -1261,7 +1445,8 @@ function isWebviewStateSnapshot(value: unknown): value is WebviewStateSnapshot {
     value.pendingAttachments.every(isAttachmentReference) &&
     (value.modelCapabilities === undefined ||
       isModelCapabilities(value.modelCapabilities)) &&
-    (value.lastInspector === undefined || isInspectorSnapshot(value.lastInspector)) &&
+    (value.lastInspector === undefined ||
+      isInspectorSnapshot(value.lastInspector)) &&
     Array.isArray(value.models) &&
     Array.isArray(value.chatConversation) &&
     value.chatConversation.every(
@@ -1272,8 +1457,8 @@ function isWebviewStateSnapshot(value: unknown): value is WebviewStateSnapshot {
           message.role === "assistant") &&
         typeof message.content === "string" &&
         (message.attachments === undefined ||
-          Array.isArray(message.attachments) &&
-          message.attachments.every(isAttachmentReference)),
+          (Array.isArray(message.attachments) &&
+            message.attachments.every(isAttachmentReference))),
     ) &&
     Array.isArray(value.agentConversation) &&
     value.agentConversation.every(isAgentMessage) &&
@@ -1286,7 +1471,9 @@ function isWebviewStateSnapshot(value: unknown): value is WebviewStateSnapshot {
 }
 
 function formatBytes(bytes: number | undefined): string {
-  if (bytes === undefined || !Number.isFinite(bytes)) {return "Unavailable";}
+  if (bytes === undefined || !Number.isFinite(bytes)) {
+    return "Unavailable";
+  }
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let value = bytes;
   let unit = 0;
@@ -1330,16 +1517,24 @@ function placeExecutionStatus(): void {
     latestUserItem !== null &&
     Boolean(
       latestUserItem.compareDocumentPosition(latestAssistantItem) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
+      Node.DOCUMENT_POSITION_FOLLOWING,
     );
   const anchor = assistantFollowsUser ? latestAssistantItem : latestUserItem;
   const hasAnchor = anchor !== null && messageList.contains(anchor);
   const isVisible = hasAnchor && !(executionState.hidden && agentStatus.hidden);
   executionStatus.hidden = !isVisible;
-  if (anchor && messageList.contains(anchor) && anchor.nextSibling !== executionStatus) {
+  if (
+    anchor &&
+    messageList.contains(anchor) &&
+    anchor.nextSibling !== executionStatus
+  ) {
     messageList.insertBefore(executionStatus, anchor.nextSibling);
   }
-  if (isVisible && anchor === latestAssistantItem && latestAssistantCopyButton) {
+  if (
+    isVisible &&
+    anchor === latestAssistantItem &&
+    latestAssistantCopyButton
+  ) {
     executionStatus.append(latestAssistantCopyButton);
   } else {
     restoreLatestCopyButton();
@@ -1347,7 +1542,9 @@ function placeExecutionStatus(): void {
 }
 
 function restoreLatestCopyButton(): void {
-  if (latestAssistantCopyButton?.parentElement !== executionStatus) {return;}
+  if (latestAssistantCopyButton?.parentElement !== executionStatus) {
+    return;
+  }
   const actions =
     latestAssistantItem?.querySelector<HTMLDivElement>(".message__actions");
   actions?.append(latestAssistantCopyButton);
@@ -1391,30 +1588,40 @@ function renderInspector(
       `Elapsed request duration: ${formatDuration(metrics.elapsedMs)}`,
       `Ollama total inference duration: ${formatDuration(metrics.totalInferenceMs)}`,
       `${tokenLabel}: ${metrics.generatedTokens ?? "Unavailable"}`,
-      `${speedLabel}: ${metrics.generationTokensPerSecond === undefined
-        ? "Unavailable"
-        : `${metrics.generationTokensPerSecond.toFixed(2)} tokens/s`}`,
+      `${speedLabel}: ${
+        metrics.generationTokensPerSecond === undefined
+          ? "Unavailable"
+          : `${metrics.generationTokensPerSecond.toFixed(2)} tokens/s`
+      }`,
       `Prompt evaluation duration: ${formatDuration(metrics.promptEvaluationMs)}`,
-      `Prompt evaluation speed: ${metrics.promptTokensPerSecond === undefined
-        ? "Unavailable"
-        : `${metrics.promptTokensPerSecond.toFixed(2)} tokens/s`}`,
+      `Prompt evaluation speed: ${
+        metrics.promptTokensPerSecond === undefined
+          ? "Unavailable"
+          : `${metrics.promptTokensPerSecond.toFixed(2)} tokens/s`
+      }`,
       `Model loading duration: ${formatDuration(metrics.modelLoadMs)}`,
       `Agent iterations: ${metrics.iterations}`,
       `Executed tools: ${metrics.executedTools}`,
-      `Context utilization: ${metrics.contextUtilization === undefined
-        ? "Unavailable"
-        : `${(metrics.contextUtilization * 100).toFixed(1)}% (based on prompt token count)`}`,
+      `Context utilization: ${
+        metrics.contextUtilization === undefined
+          ? "Unavailable"
+          : `${(metrics.contextUtilization * 100).toFixed(1)}% (based on prompt token count)`
+      }`,
     ];
     inspectorMetrics.textContent = rows.join("\n");
   }
-  inspectorTimeline.textContent = events.length > 0
-    ? events
-        .map((item) =>
-          `${item.timestamp}${item.iteration === undefined ? "" : ` · iteration ${item.iteration}`} · ${item.type}: ${item.summary}` +
-          (item.details === undefined ? "" : `\n${JSON.stringify(item.details, null, 2)}`),
-        )
-        .join("\n\n")
-    : "No execution events yet.";
+  inspectorTimeline.textContent =
+    events.length > 0
+      ? events
+          .map(
+            (item) =>
+              `${item.timestamp}${item.iteration === undefined ? "" : ` · iteration ${item.iteration}`} · ${item.type}: ${item.summary}` +
+              (item.details === undefined
+                ? ""
+                : `\n${JSON.stringify(item.details, null, 2)}`),
+          )
+          .join("\n\n")
+      : "No execution events yet.";
   updateExecutionState(inspector.phase);
 }
 
@@ -1424,8 +1631,7 @@ function renderApproval(approval: PendingToolApproval | undefined): void {
     approvalPanel.hidden = true;
     return;
   }
-  approvalOperation.textContent =
-    `${approval.operation} requested by ${approval.toolName}`;
+  approvalOperation.textContent = `${approval.operation} requested by ${approval.toolName}`;
   approvalPath.textContent = approval.targetPath;
   approvalDiff.textContent = approval.diff;
   approvalPanel.hidden = false;
@@ -1435,7 +1641,9 @@ function renderApproval(approval: PendingToolApproval | undefined): void {
 
 function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
   cancelStreamRender();
-  if (currentSessionId !== snapshot.currentSessionId) {attachmentPreviews.clear();}
+  if (currentSessionId !== snapshot.currentSessionId) {
+    attachmentPreviews.clear();
+  }
   sessions = snapshot.sessions;
   allSessions = snapshot.sessions;
   currentSessionId = snapshot.currentSessionId;
@@ -1451,8 +1659,10 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
     agentConversation: snapshot.agentConversation,
   };
   contextLength.value = String(state.numCtx);
-  temperatureInput.value = state.temperature === undefined ? "" : String(state.temperature);
-  maxOutput.value = state.numPredict === undefined ? "" : String(state.numPredict);
+  temperatureInput.value =
+    state.temperature === undefined ? "" : String(state.temperature);
+  maxOutput.value =
+    state.numPredict === undefined ? "" : String(state.numPredict);
   maxIterations.value = String(state.maxIterations);
   reasoningEffort.value = state.reasoningEffort ?? "";
   systemPrompt.value = state.systemPrompt;
@@ -1466,8 +1676,13 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
   if (models.length === 0) {
     modelSelect.add(new Option("No models installed", ""));
   } else {
-    for (const model of models) {modelSelect.add(new Option(model.name, model.name));}
-    if (state.selectedModel && models.some((model) => model.name === state.selectedModel)) {
+    for (const model of models) {
+      modelSelect.add(new Option(model.name, model.name));
+    }
+    if (
+      state.selectedModel &&
+      models.some((model) => model.name === state.selectedModel)
+    ) {
       modelSelect.value = state.selectedModel;
     } else {
       modelSelect.value = models[0].name;
@@ -1480,11 +1695,19 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
   latestAssistantItem = null;
   latestAssistantCopyButton = null;
   const messages = [
-    ...state.chatConversation.map((message) => ({ ...message, mode: "chat" as const })),
-    ...state.agentConversation.map((message) => ({ ...message, mode: "agent" as const })),
+    ...state.chatConversation.map((message) => ({
+      ...message,
+      mode: "chat" as const,
+    })),
+    ...state.agentConversation.map((message) => ({
+      ...message,
+      mode: "agent" as const,
+    })),
   ].sort((left, right) => (left.timestamp ?? 0) - (right.timestamp ?? 0));
   for (const message of messages) {
-    if (message.role === "system") {continue;}
+    if (message.role === "system") {
+      continue;
+    }
     appendMessage(
       message.role === "tool" ? "tool" : message.role,
       message.content,
@@ -1496,29 +1719,45 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
   }
   renderPendingAttachments();
 
-  const execution: ActiveExecutionSnapshot | undefined = snapshot.activeExecution;
+  const execution: ActiveExecutionSnapshot | undefined =
+    snapshot.activeExecution;
   activeRequestId = execution?.active ? execution.requestId : null;
   activeInspectorRequestId = execution?.requestId ?? null;
   streamedContent = execution?.streamedContent ?? "";
   streamedThinking = execution?.streamedThinking ?? "";
   activeAssistantItem = null;
-  if (execution && (execution.active || execution.phase === "cancelled" || execution.phase === "failed")) {
+  if (
+    execution &&
+    (execution.active ||
+      execution.phase === "cancelled" ||
+      execution.phase === "failed")
+  ) {
     if (streamedContent || streamedThinking) {
-      activeAssistantItem = appendMessage("assistant", streamedContent, streamedThinking);
+      activeAssistantItem = appendMessage(
+        "assistant",
+        streamedContent,
+        streamedThinking,
+      );
     }
   }
   if (execution) {
     renderInspector(execution.inspector);
   } else if (snapshot.lastInspector) {
     activeInspector = undefined;
-    inspectorContent.textContent = "The exact request payload was not persisted.";
+    inspectorContent.textContent =
+      "The exact request payload was not persisted.";
     renderInspector(snapshot.lastInspector);
-  } else if (snapshot.executionStatus === "running" ||
-    snapshot.executionStatus === "awaiting-approval") {
+  } else if (
+    snapshot.executionStatus === "running" ||
+    snapshot.executionStatus === "awaiting-approval"
+  ) {
     activeInspector = undefined;
-    inspectorContent.textContent = "The previous execution was active in another window.";
-    inspectorMetrics.textContent = "Metrics unavailable until this session becomes writable.";
-    inspectorTimeline.textContent = "Execution is active in another VS Code window.";
+    inspectorContent.textContent =
+      "The previous execution was active in another window.";
+    inspectorMetrics.textContent =
+      "Metrics unavailable until this session becomes writable.";
+    inspectorTimeline.textContent =
+      "Execution is active in another VS Code window.";
     updateExecutionState(
       snapshot.executionStatus === "awaiting-approval"
         ? "awaiting-approval"
@@ -1545,7 +1784,10 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
   if (snapshot.sessionStorage.available) {
     setStatus(snapshot.status);
   } else {
-    setStatus("error", snapshot.sessionStorage.error ?? "Session storage is unavailable.");
+    setStatus(
+      "error",
+      snapshot.sessionStorage.error ?? "Session storage is unavailable.",
+    );
   }
   renderSessions();
   scrollToLatest();
@@ -1553,14 +1795,19 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
 
 window.addEventListener("message", (event: MessageEvent<unknown>) => {
   const data = event.data;
-  if (!isExtensionResponse(data)) {return;}
+  if (!isExtensionResponse(data)) {
+    return;
+  }
 
   if (data.type === "stateSync" || data.type === "sessionLoaded") {
     applyStateSnapshot(data.state);
   } else if (data.type === "sessionStorageInfo") {
     renderSessionStorage(data.info);
   } else if (data.type === "sessionStoragePathSelected") {
-    sessionStorageDraft = updateSessionStoragePath(sessionStorageDraft, data.path);
+    sessionStorageDraft = updateSessionStoragePath(
+      sessionStorageDraft,
+      data.path,
+    );
     renderSessionStorageDraft();
   } else if (data.type === "sessionStorageOperation") {
     renderStorageOperation(data.state, data.message, data.info);
@@ -1569,8 +1816,12 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
       sessions = data.sessions;
       allSessions = data.sessions;
     } else {
-      if (data.query === sessionSearchQuery) {sessions = data.sessions;}
-      if (data.query === "") {allSessions = data.sessions;}
+      if (data.query === sessionSearchQuery) {
+        sessions = data.sessions;
+      }
+      if (data.query === "") {
+        allSessions = data.sessions;
+      }
     }
     currentSessionId = data.currentSessionId;
     renderSessions();
@@ -1598,7 +1849,8 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
     if (data.query === mentionQuery && !mentionMenu.hidden) {
       mentionOptions = data.candidates.map((candidate) => ({
         label: candidate.path,
-        description: candidate.kind === "folder" ? "Attach folder tree" : "Attach file",
+        description:
+          candidate.kind === "folder" ? "Attach folder tree" : "Attach file",
         action: { type: "workspace", candidate },
       }));
       renderMentionSuggestions();
@@ -1629,8 +1881,13 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
     if (models.length === 0) {
       modelSelect.add(new Option("No models installed", ""));
     } else {
-      for (const model of models) {modelSelect.add(new Option(model.name, model.name));}
-      if (state.selectedModel && models.some((model) => model.name === state.selectedModel)) {
+      for (const model of models) {
+        modelSelect.add(new Option(model.name, model.name));
+      }
+      if (
+        state.selectedModel &&
+        models.some((model) => model.name === state.selectedModel)
+      ) {
         modelSelect.value = state.selectedModel;
       } else {
         modelSelect.value = models[0].name;
@@ -1644,12 +1901,16 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
     }
     updateControls();
   } else if (data.type === "chatChunk") {
-    if (data.requestId !== activeRequestId) {return;}
+    if (data.requestId !== activeRequestId) {
+      return;
+    }
     streamedContent += data.content;
     streamedThinking += data.thinking;
     scheduleStreamRender();
   } else if (data.type === "chatDone") {
-    if (data.requestId !== activeRequestId) {return;}
+    if (data.requestId !== activeRequestId) {
+      return;
+    }
     state.chatConversation.push({
       role: "assistant",
       content: streamedContent,
@@ -1658,7 +1919,9 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
     saveState();
     finishActiveRequest();
   } else if (data.type === "agentDone") {
-    if (data.requestId !== activeRequestId) {return;}
+    if (data.requestId !== activeRequestId) {
+      return;
+    }
     state.agentConversation = data.messages.filter(
       (message) => message.role !== "system",
     );
@@ -1671,31 +1934,43 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
     saveState();
     finishActiveRequest();
   } else if (data.type === "agentHistory") {
-    if (data.requestId !== activeRequestId) {return;}
+    if (data.requestId !== activeRequestId) {
+      return;
+    }
     state.agentConversation = data.messages.filter(
       (message) => message.role !== "system",
     );
     saveState();
   } else if (data.type === "chatError") {
-    if (data.requestId !== activeRequestId) {return;}
+    if (data.requestId !== activeRequestId) {
+      return;
+    }
     appendMessage("error", `Error: ${data.message}`);
     finishActiveRequest();
   } else if (data.type === "chatCancelled") {
-    if (data.requestId !== activeRequestId) {return;}
+    if (data.requestId !== activeRequestId) {
+      return;
+    }
     appendMessage("assistant", "Generation cancelled.");
     finishActiveRequest();
   } else if (data.type === "agentStatus") {
-    if (data.status.requestId !== activeRequestId) {return;}
+    if (data.status.requestId !== activeRequestId) {
+      return;
+    }
     agentStatus.hidden = false;
     agentStatus.textContent =
       `${data.status.operation}: ${data.status.toolName} · ${data.status.targetPath} · ` +
       `iteration ${data.status.iteration}`;
     placeExecutionStatus();
   } else if (data.type === "toolApproval") {
-    if (data.approval.requestId !== activeRequestId) {return;}
+    if (data.approval.requestId !== activeRequestId) {
+      return;
+    }
     renderApproval(data.approval);
   } else if (data.type === "toolResult") {
-    if (data.requestId !== activeRequestId) {return;}
+    if (data.requestId !== activeRequestId) {
+      return;
+    }
     const outcome =
       data.approved === null
         ? "completed"
@@ -1710,7 +1985,9 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
       data.targetPath,
     );
   } else if (data.type === "requestInspector") {
-    if (data.requestId !== activeRequestId) {return;}
+    if (data.requestId !== activeRequestId) {
+      return;
+    }
     activeInspectorRequestId = data.requestId;
     inspectorContent.textContent = JSON.stringify(data.request, null, 2);
   }
@@ -1741,7 +2018,9 @@ function readNumber(
   maximum: number,
   integer = false,
 ): number | undefined {
-  if (!input.value.trim()) {return undefined;}
+  if (!input.value.trim()) {
+    return undefined;
+  }
   const value = Number(input.value);
   if (
     !Number.isFinite(value) ||
@@ -1755,7 +2034,9 @@ function readNumber(
 }
 
 function submitApproval(approved: boolean): void {
-  if (!activeApproval) {return;}
+  if (!activeApproval) {
+    return;
+  }
   vscode.postMessage({
     type: "approveTool",
     approvalId: activeApproval.approvalId,
@@ -1798,13 +2079,16 @@ messageInput.addEventListener("keydown", (event) => {
   }
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
-    if (!sendButton.disabled) {chatForm.requestSubmit();}
+    if (!sendButton.disabled) {
+      chatForm.requestSubmit();
+    }
   }
 });
 
 modelSelect.addEventListener("change", () => {
   state.selectedModel =
-    modelSelect.value && models.some((model) => model.name === modelSelect.value)
+    modelSelect.value &&
+    models.some((model) => model.name === modelSelect.value)
       ? modelSelect.value
       : undefined;
   saveState();
@@ -1844,7 +2128,9 @@ sessionsToggle.addEventListener("click", () => {
 sessionSearch.addEventListener("input", () => {
   sessionSearchQuery = sessionSearch.value;
   renderSessions();
-  if (sessionSearchTimer) {clearTimeout(sessionSearchTimer);}
+  if (sessionSearchTimer) {
+    clearTimeout(sessionSearchTimer);
+  }
   sessionSearchTimer = setTimeout(() => {
     sessionSearchTimer = undefined;
     vscode.postMessage({
@@ -1872,14 +2158,20 @@ sessionRenameDialog.addEventListener("close", () => {
   }
 });
 
-settingsInferenceTab.addEventListener("click", () => selectSettingsTab("inference"));
-settingsStorageTab.addEventListener("click", () => selectSettingsTab("storage"));
+settingsInferenceTab.addEventListener("click", () =>
+  selectSettingsTab("inference"),
+);
+settingsStorageTab.addEventListener("click", () =>
+  selectSettingsTab("storage"),
+);
 for (const [tab, name] of [
   [settingsInferenceTab, "inference"],
   [settingsStorageTab, "storage"],
 ] as const) {
   tab.addEventListener("keydown", (event) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {return;}
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
+      return;
+    }
     event.preventDefault();
     const next = name === "inference" ? "storage" : "inference";
     selectSettingsTab(next);
@@ -1916,7 +2208,9 @@ inspectorClose.addEventListener("click", () =>
 );
 
 sendButton.addEventListener("click", (event) => {
-  if (!activeRequestId) {return;}
+  if (!activeRequestId) {
+    return;
+  }
   event.preventDefault();
   vscode.postMessage({
     type: "cancel",
@@ -1932,7 +2226,9 @@ rejectButton.addEventListener("click", () => submitApproval(false));
 
 attachmentMenu.addEventListener("click", (event) => {
   const target = event.target;
-  if (!(target instanceof Element)) {return;}
+  if (!(target instanceof Element)) {
+    return;
+  }
   const button = target.closest<HTMLButtonElement>("[data-attachment-action]");
   const action = button?.dataset.attachmentAction;
   if (
@@ -1952,7 +2248,9 @@ attachmentMenu.addEventListener("click", (event) => {
 
 async function postDroppedFiles(files: FileList | File[]): Promise<void> {
   const chosen = Array.from(files);
-  if (chosen.length === 0) {return;}
+  if (chosen.length === 0) {
+    return;
+  }
   if (chosen.length > 4) {
     showAttachmentError("Drop no more than four files at a time.");
     return;
@@ -1961,11 +2259,14 @@ async function postDroppedFiles(files: FileList | File[]): Promise<void> {
     const data = await Promise.all(
       chosen.map(async (file) => {
         if (file.size === 0 || file.size > 4 * 1024 * 1024) {
-          throw new Error(`"${file.name}" is empty or exceeds the 4 MiB attachment limit.`);
+          throw new Error(
+            `"${file.name}" is empty or exceeds the 4 MiB attachment limit.`,
+          );
         }
         const reader = new FileReader();
         const base64 = await new Promise<string>((resolve, reject) => {
-          reader.onerror = () => reject(new Error(`Unable to read "${file.name}".`));
+          reader.onerror = () =>
+            reject(new Error(`Unable to read "${file.name}".`));
           reader.onload = () => {
             if (typeof reader.result !== "string") {
               reject(new Error(`Unable to read "${file.name}".`));
@@ -1984,26 +2285,38 @@ async function postDroppedFiles(files: FileList | File[]): Promise<void> {
       }),
     );
     clearAttachmentError();
-    vscode.postMessage({ type: "attachDroppedFiles", files: data } satisfies WebviewRequest);
+    vscode.postMessage({
+      type: "attachDroppedFiles",
+      files: data,
+    } satisfies WebviewRequest);
   } catch (error) {
-    showAttachmentError(error instanceof Error ? error.message : "Unable to read dropped files.");
+    showAttachmentError(
+      error instanceof Error ? error.message : "Unable to read dropped files.",
+    );
   }
 }
 
 messageInput.addEventListener("paste", (event) => {
-  const files = Array.from(event.clipboardData?.files ?? [])
-    .filter((file) => file.type.startsWith("image/"));
-  if (files.length === 0) {return;}
+  const files = Array.from(event.clipboardData?.files ?? []).filter((file) =>
+    file.type.startsWith("image/"),
+  );
+  if (files.length === 0) {
+    return;
+  }
   event.preventDefault();
   void postDroppedFiles(files);
 });
 
 chatForm.addEventListener("dragover", (event) => {
-  if (event.dataTransfer?.files.length) {event.preventDefault();}
+  if (event.dataTransfer?.files.length) {
+    event.preventDefault();
+  }
 });
 chatForm.addEventListener("drop", (event) => {
   const files = event.dataTransfer?.files;
-  if (!files?.length) {return;}
+  if (!files?.length) {
+    return;
+  }
   event.preventDefault();
   void postDroppedFiles(files);
 });
@@ -2054,7 +2367,10 @@ historyEnabled.addEventListener("change", () => {
 });
 
 storageModeDefault.addEventListener("change", () => {
-  sessionStorageDraft = updateSessionStorageMode(sessionStorageDraft, "default");
+  sessionStorageDraft = updateSessionStorageMode(
+    sessionStorageDraft,
+    "default",
+  );
   renderSessionStorageDraft();
 });
 storageModeCustom.addEventListener("change", () => {
@@ -2062,7 +2378,10 @@ storageModeCustom.addEventListener("change", () => {
   renderSessionStorageDraft();
 });
 storagePath.addEventListener("input", () => {
-  sessionStorageDraft = updateSessionStoragePath(sessionStorageDraft, storagePath.value);
+  sessionStorageDraft = updateSessionStoragePath(
+    sessionStorageDraft,
+    storagePath.value,
+  );
   renderSessionStorageDraft();
 });
 storageBrowse.addEventListener("click", () => {
@@ -2079,13 +2398,18 @@ storageOpen.addEventListener("click", () => {
   vscode.postMessage({ type: "openSessionStorage" } satisfies WebviewRequest);
 });
 storageReset.addEventListener("click", () => {
-  sessionStorageDraft = updateSessionStorageMode(sessionStorageDraft, "default");
+  sessionStorageDraft = updateSessionStorageMode(
+    sessionStorageDraft,
+    "default",
+  );
   renderSessionStorageDraft();
 });
 
 chatForm.addEventListener("submit", (event) => {
   event.preventDefault();
-  if (activeRequestId) {return;}
+  if (activeRequestId) {
+    return;
+  }
   if (
     status !== "ready" ||
     activeRequestId ||
@@ -2095,7 +2419,9 @@ chatForm.addEventListener("submit", (event) => {
     return;
   }
   const text = messageInput.value.trim();
-  if (!text && pendingAttachments.length === 0) {return;}
+  if (!text && pendingAttachments.length === 0) {
+    return;
+  }
   const attachmentIds = pendingAttachments.map((item) => item.id);
   const submittedAttachments = [...pendingAttachments];
 

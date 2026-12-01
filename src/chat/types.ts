@@ -28,6 +28,7 @@ export interface AgentMessage {
   id?: string;
   timestamp?: number;
   model?: string;
+  workspaceUri?: string;
   executionStatus?: ExecutionPhase;
 }
 
@@ -154,8 +155,44 @@ export interface ChatPreferences {
   temperature?: number;
   numPredict?: number;
   reasoningEffort?: "low" | "medium" | "high";
+  autoCompactContext?: boolean;
+  contextCompactionThreshold?: number;
+  reservedOutputTokens?: number;
+  summaryTokenBudget?: number;
   historyEnabled: boolean;
   maxIterations: number;
+}
+
+export interface ContextSummary {
+  text: string;
+  summarizedMessageCount: number;
+  updatedAt: number;
+  workspaceUri?: string;
+}
+
+export interface ContextMemory {
+  schemaVersion: 1;
+  chat?: ContextSummary;
+  agent: ContextSummary[];
+}
+
+export interface ContextAllocation {
+  estimated: true;
+  contextLength: number;
+  availableInputTokens: number;
+  estimatedInputTokens: number;
+  reservedOutputTokens: number;
+  remainingTokens: number;
+  utilization: number;
+  systemTokens: number;
+  toolDefinitionTokens: number;
+  summaryTokens: number;
+  recentMessageTokens: number;
+  attachmentTokens: number;
+  toolCallTokens: number;
+  toolResultTokens: number;
+  excludedMessageCount: number;
+  warning?: "near-limit" | "over-limit";
 }
 
 export type ExecutionPhase =
@@ -205,6 +242,7 @@ export interface InspectorSnapshot {
   phase: ExecutionPhase;
   request?: InspectorPayload;
   metrics?: InferenceMetrics;
+  contextAllocation?: ContextAllocation;
   events: InspectorEvent[];
 }
 
@@ -253,6 +291,7 @@ export interface PersistedSession {
     content: string;
     thinking: string;
   };
+  contextMemory?: ContextMemory;
   lastInspector?: InspectorSnapshot;
   workspaceUri?: string;
 }
@@ -276,6 +315,7 @@ export interface WebviewStateSnapshot {
   models: Array<{ name: string; size: number; modifiedAt: string }>;
   sessions: ChatSessionSummary[];
   currentSessionId: string;
+  workspaceUri?: string;
   sessionStorage: SessionStorageInfo;
   status: ChatStatus;
   chatConversation: ConversationMessage[];
@@ -287,6 +327,7 @@ export interface WebviewStateSnapshot {
   sessionReadOnly: boolean;
   executionStatus: SessionExecutionStatus;
   lastInspector?: InspectorSnapshot;
+  contextMemory?: ContextMemory;
 }
 
 export type WebviewRequest =
@@ -317,6 +358,9 @@ export type WebviewRequest =
   | { type: "renameSession"; sessionId: string; title: string }
   | { type: "deleteSession"; sessionId: string }
   | { type: "cancel"; requestId: string }
+  | { type: "compactContext" }
+  | { type: "clearContextSummary" }
+  | { type: "cancelContextCompaction" }
   | { type: "approveTool"; approvalId: string; approved: boolean }
   | { type: "newConversation" };
 
@@ -358,6 +402,11 @@ export type ExtensionResponse =
       currentSessionId: string;
     }
   | { type: "inspectorUpdate"; requestId: string; inspector: InspectorSnapshot }
+  | {
+      type: "contextCompaction";
+      state: "started" | "progress" | "succeeded" | "failed" | "cancelled";
+      message: string;
+    }
   | { type: "status"; status: ChatStatus; message?: string }
   | {
       type: "models";

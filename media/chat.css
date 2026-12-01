@@ -1489,6 +1489,23 @@ h1 {
   margin-top: -4px;
 }
 
+.context-memory-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.context-memory-actions .button {
+  min-height: 28px;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+#context-summary-details {
+  margin-top: var(--space-2);
+}
+
 .checkbox-label {
   display: flex !important;
   align-items: center;

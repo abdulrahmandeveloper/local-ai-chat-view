@@ -18,6 +18,9 @@ import {
   AgentMessage,
   ChatPreferences,
   ChatSessionSummary,
+  ContextAllocation,
+  ContextMemory,
+  ContextSummary,
   ConversationMessage,
   InferenceMetrics,
   InspectorEvent,
@@ -116,11 +119,18 @@ export class SessionStore {
       }
       return value;
     } catch (error) {
-      if (this.isErrorCode(error, "ENOENT")) {return undefined;}
+      if (this.isErrorCode(error, "ENOENT")) {
+        return undefined;
+      }
       await this.quarantineSessionFile(id);
       await this.removeFromIndex(id);
-      console.error(`Session ${id} could not be restored; its file was quarantined.`, error);
-      throw new Error("This session is damaged and was moved aside. Other sessions are still available.");
+      console.error(
+        `Session ${id} could not be restored; its file was quarantined.`,
+        error,
+      );
+      throw new Error(
+        "This session is damaged and was moved aside. Other sessions are still available.",
+      );
     }
   }
 
@@ -133,7 +143,9 @@ export class SessionStore {
     try {
       const migrationOwner = await this.readLockOwner(this.migrationLockPath);
       if (migrationOwner) {
-        if (migrationOwner.token !== migrationLease?.token) {return undefined;}
+        if (migrationOwner.token !== migrationLease?.token) {
+          return undefined;
+        }
       } else if (await this.removeStaleLock(this.migrationLockPath)) {
         // A dead migration can no longer prevent session access.
       } else {
@@ -141,7 +153,9 @@ export class SessionStore {
           await stat(this.migrationLockPath);
           return undefined;
         } catch (error) {
-          if (!this.isErrorCode(error, "ENOENT")) {throw error;}
+          if (!this.isErrorCode(error, "ENOENT")) {
+            throw error;
+          }
         }
       }
 
@@ -150,7 +164,10 @@ export class SessionStore {
         try {
           await mkdir(lockPath, { mode: 0o700 });
           await this.assertContainedDirectory(lockPath);
-          const lease: SessionLease = { id, token: randomBytes(16).toString("hex") };
+          const lease: SessionLease = {
+            id,
+            token: randomBytes(16).toString("hex"),
+          };
           await writeFile(
             join(lockPath, "owner.json"),
             JSON.stringify({
@@ -167,7 +184,9 @@ export class SessionStore {
             await this.removeLockDirectory(lockPath);
             throw error;
           }
-          if (!(await this.removeStaleLock(lockPath))) {return undefined;}
+          if (!(await this.removeStaleLock(lockPath))) {
+            return undefined;
+          }
         }
       }
       return undefined;
@@ -182,7 +201,9 @@ export class SessionStore {
     try {
       names = await readdir(this.sessionsDirectory);
     } catch (error) {
-      if (this.isErrorCode(error, "ENOENT")) {return [];}
+      if (this.isErrorCode(error, "ENOENT")) {
+        return [];
+      }
       throw error;
     }
     return names
@@ -198,7 +219,9 @@ export class SessionStore {
   ): Promise<SessionMigrationResult> {
     const sourceBarrier = await this.acquireMigrationBarrier();
     if (!sourceBarrier) {
-      throw new Error("Session storage is already being migrated in another VS Code window.");
+      throw new Error(
+        "Session storage is already being migrated in another VS Code window.",
+      );
     }
     let destinationBarrier: StorageMigrationLease | undefined;
     const sourceLeases = new Map<string, SessionLease>();
@@ -211,10 +234,12 @@ export class SessionStore {
     try {
       destinationBarrier = await destination.acquireMigrationBarrier();
       if (!destinationBarrier) {
-        throw new Error("The destination is being changed in another VS Code window.");
+        throw new Error(
+          "The destination is being changed in another VS Code window.",
+        );
       }
-      previousDestinationLastSession =
-        (await destination.listSessions()).lastSessionId;
+      previousDestinationLastSession = (await destination.listSessions())
+        .lastSessionId;
       const sourceIds = await this.listSessionFileIds();
       const destinationIds = await destination.listSessionFileIds();
       const destinationIdSet = new Set(destinationIds);
@@ -228,7 +253,9 @@ export class SessionStore {
       for (const id of sourceIds) {
         const lease = await this.acquireSessionLock(id, sourceBarrier);
         if (!lease) {
-          throw new Error("A session is being edited in another VS Code window. Close it or retry migration.");
+          throw new Error(
+            "A session is being edited in another VS Code window. Close it or retry migration.",
+          );
         }
         sourceLeases.set(id, lease);
       }
@@ -239,15 +266,24 @@ export class SessionStore {
         if (!source) {
           throw new Error(`Session ${id} disappeared during migration.`);
         }
-        const lease = await destination.acquireSessionLock(id, destinationBarrier);
+        const lease = await destination.acquireSessionLock(
+          id,
+          destinationBarrier,
+        );
         if (!lease) {
-          throw new Error("The destination changed during migration. No existing session was overwritten.");
+          throw new Error(
+            "The destination changed during migration. No existing session was overwritten.",
+          );
         }
         destinationLeases.set(id, lease);
         const attachmentReferences = [
           ...(source.pendingAttachments ?? []),
-          ...source.chatConversation.flatMap((message) => message.attachments ?? []),
-          ...source.agentConversation.flatMap((message) => message.attachments ?? []),
+          ...source.chatConversation.flatMap(
+            (message) => message.attachments ?? [],
+          ),
+          ...source.agentConversation.flatMap(
+            (message) => message.attachments ?? [],
+          ),
         ];
         await this.attachmentStore.copySessionTo(
           destination.attachmentStore,
@@ -259,10 +295,15 @@ export class SessionStore {
         await destination.saveSession({ ...source, revision: 0 }, lease);
         const restored = await destination.loadSession(id);
         if (!restored || !this.sessionsMatch(source, restored)) {
-          throw new Error(`Session ${id} failed verification at the destination.`);
+          throw new Error(
+            `Session ${id} failed verification at the destination.`,
+          );
         }
       }
-      if (sourceIndex.lastSessionId && sourceIds.includes(sourceIndex.lastSessionId)) {
+      if (
+        sourceIndex.lastSessionId &&
+        sourceIds.includes(sourceIndex.lastSessionId)
+      ) {
         destinationMutated = true;
         await destination.setLastSession(sourceIndex.lastSessionId);
       }
@@ -272,7 +313,9 @@ export class SessionStore {
       if (moveOriginals) {
         for (const id of sourceIds) {
           const lease = sourceLeases.get(id);
-          if (!lease) {continue;}
+          if (!lease) {
+            continue;
+          }
           try {
             await this.deleteSession(id, lease);
           } catch (error) {
@@ -285,7 +328,9 @@ export class SessionStore {
       if (!committed && destinationBarrier && destinationMutated) {
         for (const id of copiedIds) {
           const lease = destinationLeases.get(id);
-          if (!lease) {continue;}
+          if (!lease) {
+            continue;
+          }
           try {
             await destination.deleteSession(id, lease);
           } catch (rollbackError) {
@@ -320,34 +365,48 @@ export class SessionStore {
   ): Promise<void> {
     const barrier = await this.acquireMigrationBarrier();
     if (!barrier) {
-      throw new Error("Session storage is already being changed in another VS Code window.");
+      throw new Error(
+        "Session storage is already being changed in another VS Code window.",
+      );
     }
     const leases: SessionLease[] = [];
     try {
       for (const id of await this.listSessionFileIds()) {
         const lease = await this.acquireSessionLock(id, barrier);
         if (!lease) {
-          throw new Error("A session is being edited in another VS Code window. Close it or retry.");
+          throw new Error(
+            "A session is being edited in another VS Code window. Close it or retry.",
+          );
         }
         leases.push(lease);
       }
       await commitStoragePath();
     } finally {
-      for (const lease of leases) {await this.releaseSessionLock(lease);}
+      for (const lease of leases) {
+        await this.releaseSessionLock(lease);
+      }
       await this.releaseMigrationBarrier(barrier);
     }
   }
 
   async isMigrationInProgress(): Promise<boolean> {
-    if (this.storageRootDevice === undefined) {return false;}
+    if (this.storageRootDevice === undefined) {
+      return false;
+    }
     const owner = await this.readLockOwner(this.migrationLockPath);
-    if (owner) {return true;}
-    if (await this.removeStaleLock(this.migrationLockPath)) {return false;}
+    if (owner) {
+      return true;
+    }
+    if (await this.removeStaleLock(this.migrationLockPath)) {
+      return false;
+    }
     try {
       await stat(this.migrationLockPath);
       return true;
     } catch (error) {
-      if (this.isErrorCode(error, "ENOENT")) {return false;}
+      if (this.isErrorCode(error, "ENOENT")) {
+        return false;
+      }
       throw error;
     }
   }
@@ -375,7 +434,9 @@ export class SessionStore {
             await this.removeLockDirectory(this.migrationLockPath);
             throw error;
           }
-          if (!(await this.removeStaleLock(this.migrationLockPath))) {return undefined;}
+          if (!(await this.removeStaleLock(this.migrationLockPath))) {
+            return undefined;
+          }
         }
       }
       return undefined;
@@ -392,11 +453,15 @@ export class SessionStore {
   }
 
   async releaseSessionLock(lease: SessionLease | undefined): Promise<void> {
-    if (!lease) {return;}
+    if (!lease) {
+      return;
+    }
     const lockPath = this.sessionLockPath(lease.id);
     const owner = await this.readLockOwner(lockPath);
     this.leaseRevisions.delete(lease.token);
-    if (owner?.token !== lease.token) {return;}
+    if (owner?.token !== lease.token) {
+      return;
+    }
     await rm(lockPath, { recursive: true, force: true });
   }
 
@@ -405,17 +470,25 @@ export class SessionStore {
     const lockPath = this.sessionLockPath(id);
     const owner = await this.readLockOwner(lockPath);
     if (!owner) {
-      if (await this.removeStaleLock(lockPath)) {return false;}
+      if (await this.removeStaleLock(lockPath)) {
+        return false;
+      }
       try {
         await stat(lockPath);
         return true;
       } catch (error) {
-        if (this.isErrorCode(error, "ENOENT")) {return false;}
+        if (this.isErrorCode(error, "ENOENT")) {
+          return false;
+        }
         throw error;
       }
     }
-    if (lease?.id === id && owner.token === lease.token) {return false;}
-    if (await this.removeStaleLock(lockPath)) {return false;}
+    if (lease?.id === id && owner.token === lease.token) {
+      return false;
+    }
+    if (await this.removeStaleLock(lockPath)) {
+      return false;
+    }
     return true;
   }
 
@@ -428,9 +501,12 @@ export class SessionStore {
       await this.assertLease(lease);
       const existing = await this.readSessionFile(session.id);
       const revision = existing?.revision ?? 0;
-      const expectedRevision = this.leaseRevisions.get(lease.token) ?? session.revision;
+      const expectedRevision =
+        this.leaseRevisions.get(lease.token) ?? session.revision;
       if (revision !== expectedRevision) {
-        throw new Error("This session changed in another VS Code window. Reopen it before saving.");
+        throw new Error(
+          "This session changed in another VS Code window. Reopen it before saving.",
+        );
       }
       const nextRevision = revision + 1;
       const persisted: PersistedSession = {
@@ -442,7 +518,10 @@ export class SessionStore {
         throw new Error("The session contains invalid data and was not saved.");
       }
       await mkdir(this.sessionsDirectory, { recursive: true });
-      await this.atomicWrite(this.sessionPath(session.id), JSON.stringify(persisted));
+      await this.atomicWrite(
+        this.sessionPath(session.id),
+        JSON.stringify(persisted),
+      );
       this.leaseRevisions.set(lease.token, nextRevision);
       await this.updateIndex((index) => {
         const summary = this.toSummary(persisted);
@@ -459,7 +538,9 @@ export class SessionStore {
   }
 
   async setLastSession(id: string | undefined): Promise<void> {
-    if (id !== undefined) {this.assertId(id);}
+    if (id !== undefined) {
+      this.assertId(id);
+    }
     await this.updateIndex((index) => ({
       ...index,
       ...(id ? { lastSessionId: id } : { lastSessionId: undefined }),
@@ -474,7 +555,9 @@ export class SessionStore {
         try {
           await rm(this.sessionPath(id));
         } catch (error) {
-          if (!this.isErrorCode(error, "ENOENT")) {throw error;}
+          if (!this.isErrorCode(error, "ENOENT")) {
+            throw error;
+          }
         }
         await this.updateIndex((index) => ({
           ...index,
@@ -495,7 +578,9 @@ export class SessionStore {
   private async readIndex(): Promise<SessionIndex> {
     try {
       await this.assertRegularFile(this.indexPath);
-      const parsed: unknown = JSON.parse(await readFile(this.indexPath, "utf8"));
+      const parsed: unknown = JSON.parse(
+        await readFile(this.indexPath, "utf8"),
+      );
       if (this.isSessionIndex(parsed)) {
         const existing: ChatSessionSummary[] = [];
         for (const summary of parsed.sessions) {
@@ -503,7 +588,9 @@ export class SessionStore {
             await stat(this.sessionPath(summary.id));
             existing.push(summary);
           } catch (error) {
-            if (!this.isErrorCode(error, "ENOENT")) {throw error;}
+            if (!this.isErrorCode(error, "ENOENT")) {
+              throw error;
+            }
           }
         }
         if (existing.length !== parsed.sessions.length) {
@@ -518,11 +605,17 @@ export class SessionStore {
         return parsed;
       }
     } catch (error) {
-      if (!this.isErrorCode(error, "ENOENT") && !(error instanceof SyntaxError)) {
+      if (
+        !this.isErrorCode(error, "ENOENT") &&
+        !(error instanceof SyntaxError)
+      ) {
         throw error;
       }
       if (error instanceof SyntaxError) {
-        console.error("The session index is damaged; rebuilding it from session files.", error);
+        console.error(
+          "The session index is damaged; rebuilding it from session files.",
+          error,
+        );
       }
     }
     const rebuilt = await this.rebuildIndex();
@@ -544,32 +637,49 @@ export class SessionStore {
     const sessions: ChatSessionSummary[] = [];
     for (const name of names) {
       const id = name.endsWith(".json") ? name.slice(0, -5) : "";
-      if (!sessionIdPattern.test(id)) {continue;}
+      if (!sessionIdPattern.test(id)) {
+        continue;
+      }
       try {
         const session = await this.readSessionFile(id);
-        if (session) {sessions.push(this.toSummary(session));}
+        if (session) {
+          sessions.push(this.toSummary(session));
+        }
       } catch (error) {
-        if (this.isErrorCode(error, "ENOENT")) {continue;}
-        console.error(`Session ${id} could not be indexed and was quarantined.`, error);
+        if (this.isErrorCode(error, "ENOENT")) {
+          continue;
+        }
+        console.error(
+          `Session ${id} could not be indexed and was quarantined.`,
+          error,
+        );
         await this.quarantineSessionFile(id);
       }
     }
     return {
       schemaVersion: 1,
-      sessions: sessions.sort((left, right) => right.updatedAt - left.updatedAt),
+      sessions: sessions.sort(
+        (left, right) => right.updatedAt - left.updatedAt,
+      ),
     };
   }
 
-  private async readSessionFile(id: string): Promise<PersistedSession | undefined> {
+  private async readSessionFile(
+    id: string,
+  ): Promise<PersistedSession | undefined> {
     try {
       await this.assertRegularFile(this.sessionPath(id));
-      const value: unknown = JSON.parse(await readFile(this.sessionPath(id), "utf8"));
+      const value: unknown = JSON.parse(
+        await readFile(this.sessionPath(id), "utf8"),
+      );
       if (!this.isPersistedSession(value) || value.id !== id) {
         throw new Error("The session file has an invalid format.");
       }
       return value;
     } catch (error) {
-      if (this.isErrorCode(error, "ENOENT")) {return undefined;}
+      if (this.isErrorCode(error, "ENOENT")) {
+        return undefined;
+      }
       throw error;
     }
   }
@@ -583,7 +693,9 @@ export class SessionStore {
       let index: SessionIndex;
       try {
         await this.assertRegularFile(this.indexPath);
-        const parsed: unknown = JSON.parse(await readFile(this.indexPath, "utf8"));
+        const parsed: unknown = JSON.parse(
+          await readFile(this.indexPath, "utf8"),
+        );
         index = this.isSessionIndex(parsed)
           ? parsed
           : await this.rebuildIndex();
@@ -623,11 +735,15 @@ export class SessionStore {
           await this.removeLockDirectory(lockPath);
           throw error;
         }
-        if (await this.removeStaleLock(lockPath)) {continue;}
+        if (await this.removeStaleLock(lockPath)) {
+          continue;
+        }
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
     }
-    throw new Error("Session metadata is busy in another VS Code window. Try again shortly.");
+    throw new Error(
+      "Session metadata is busy in another VS Code window. Try again shortly.",
+    );
   }
 
   private async assertLease(lease: SessionLease): Promise<void> {
@@ -636,11 +752,15 @@ export class SessionStore {
     }
     const owner = await this.readLockOwner(this.sessionLockPath(lease.id));
     if (!owner || owner.token !== lease.token) {
-      throw new Error("This session is read-only because its editing lock was lost.");
+      throw new Error(
+        "This session is read-only because its editing lock was lost.",
+      );
     }
   }
 
-  private async readLockOwner(lockPath: string): Promise<LockOwner | undefined> {
+  private async readLockOwner(
+    lockPath: string,
+  ): Promise<LockOwner | undefined> {
     try {
       const lockDirectory = await lstat(lockPath);
       if (lockDirectory.isSymbolicLink() || !lockDirectory.isDirectory()) {
@@ -666,7 +786,9 @@ export class SessionStore {
       }
       return undefined;
     } catch (error) {
-      if (this.isErrorCode(error, "ENOENT") || error instanceof SyntaxError) {return undefined;}
+      if (this.isErrorCode(error, "ENOENT") || error instanceof SyntaxError) {
+        return undefined;
+      }
       throw error;
     }
   }
@@ -681,17 +803,23 @@ export class SessionStore {
           return true;
         }
       } catch (error) {
-        if (this.isErrorCode(error, "ENOENT")) {return true;}
+        if (this.isErrorCode(error, "ENOENT")) {
+          return true;
+        }
         throw error;
       }
       return false;
     }
-    if (owner.host !== hostname()) {return false;}
+    if (owner.host !== hostname()) {
+      return false;
+    }
     try {
       process.kill(owner.pid, 0);
       return false;
     } catch (error) {
-      if (!this.isErrorCode(error, "ESRCH")) {return false;}
+      if (!this.isErrorCode(error, "ESRCH")) {
+        return false;
+      }
       await rm(lockPath, { recursive: true, force: true });
       return true;
     }
@@ -711,20 +839,30 @@ export class SessionStore {
 
   private async quarantineSessionFile(id: string): Promise<void> {
     try {
-      await rename(this.sessionPath(id), `${this.sessionPath(id)}.corrupt-${Date.now()}`);
+      await rename(
+        this.sessionPath(id),
+        `${this.sessionPath(id)}.corrupt-${Date.now()}`,
+      );
     } catch (error) {
-      if (!this.isErrorCode(error, "ENOENT")) {throw error;}
+      if (!this.isErrorCode(error, "ENOENT")) {
+        throw error;
+      }
     }
   }
 
-  private async enqueueSave<T>(id: string, operation: () => Promise<T>): Promise<T> {
+  private async enqueueSave<T>(
+    id: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
     const previous = this.saveQueues.get(id) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(operation);
     this.saveQueues.set(id, next);
     try {
       return await next;
     } finally {
-      if (this.saveQueues.get(id) === next) {this.saveQueues.delete(id);}
+      if (this.saveQueues.get(id) === next) {
+        this.saveQueues.delete(id);
+      }
     }
   }
 
@@ -742,7 +880,9 @@ export class SessionStore {
       try {
         await rm(temporaryPath);
       } catch (cleanupError) {
-        if (!this.isErrorCode(cleanupError, "ENOENT")) {throw cleanupError;}
+        if (!this.isErrorCode(cleanupError, "ENOENT")) {
+          throw cleanupError;
+        }
       }
       throw error;
     }
@@ -757,9 +897,14 @@ export class SessionStore {
     };
   }
 
-  private sessionsMatch(left: PersistedSession, right: PersistedSession): boolean {
-    return JSON.stringify({ ...left, revision: 0 }) ===
-      JSON.stringify({ ...right, revision: 0 });
+  private sessionsMatch(
+    left: PersistedSession,
+    right: PersistedSession,
+  ): boolean {
+    return (
+      JSON.stringify({ ...left, revision: 0 }) ===
+      JSON.stringify({ ...right, revision: 0 })
+    );
   }
 
   private errorText(error: unknown): string {
@@ -785,7 +930,9 @@ export class SessionStore {
   private async assertRegularFile(filePath: string): Promise<void> {
     const details = await lstat(filePath);
     if (details.isSymbolicLink() || !details.isFile()) {
-      throw new Error("Session storage contains a non-regular file; access was denied.");
+      throw new Error(
+        "Session storage contains a non-regular file; access was denied.",
+      );
     }
     await this.assertContainedDirectory(dirname(filePath));
   }
@@ -793,7 +940,9 @@ export class SessionStore {
   private async assertContainedDirectory(directoryPath: string): Promise<void> {
     const root = await realpath(this.storageRoot);
     if ((await stat(root)).dev !== this.storageRootDevice) {
-      throw new Error("The session storage volume is unavailable or has changed.");
+      throw new Error(
+        "The session storage volume is unavailable or has changed.",
+      );
     }
     const target = await realpath(directoryPath);
     const pathFromRoot = relative(root, target);
@@ -802,7 +951,9 @@ export class SessionStore {
       pathFromRoot.startsWith(`..${sep}`) ||
       isAbsolute(pathFromRoot)
     ) {
-      throw new Error("Session storage path escaped the extension global storage directory.");
+      throw new Error(
+        "Session storage path escaped the extension global storage directory.",
+      );
     }
   }
 
@@ -829,8 +980,8 @@ export class SessionStore {
           typeof item.updatedAt === "number",
       ) &&
       (!("lastSessionId" in value) ||
-        typeof value.lastSessionId === "string" &&
-        sessionIdPattern.test(value.lastSessionId))
+        (typeof value.lastSessionId === "string" &&
+          sessionIdPattern.test(value.lastSessionId)))
     );
   }
 
@@ -860,15 +1011,27 @@ export class SessionStore {
       !("chatConversation" in value) ||
       !Array.isArray(value.chatConversation) ||
       !value.chatConversation.every((message) =>
-        this.isConversationMessage(message, typeof value.id === "string" ? value.id : "")) ||
+        this.isConversationMessage(
+          message,
+          typeof value.id === "string" ? value.id : "",
+        ),
+      ) ||
       !("agentConversation" in value) ||
       !Array.isArray(value.agentConversation) ||
       !value.agentConversation.every((message) =>
-        this.isAgentMessage(message, typeof value.id === "string" ? value.id : "")) ||
+        this.isAgentMessage(
+          message,
+          typeof value.id === "string" ? value.id : "",
+        ),
+      ) ||
       ("pendingAttachments" in value &&
         (!Array.isArray(value.pendingAttachments) ||
           !value.pendingAttachments.every((item) =>
-            this.isAttachmentReference(item, typeof value.id === "string" ? value.id : "")))) ||
+            this.isAttachmentReference(
+              item,
+              typeof value.id === "string" ? value.id : "",
+            ),
+          ))) ||
       !("executionStatus" in value) ||
       !(
         value.executionStatus === "idle" ||
@@ -879,7 +1042,17 @@ export class SessionStore {
         value.executionStatus === "failed" ||
         value.executionStatus === "interrupted"
       ) ||
-      ("workspaceUri" in value && typeof value.workspaceUri !== "string")
+      ("workspaceUri" in value && typeof value.workspaceUri !== "string") ||
+      ("contextMemory" in value &&
+        (!this.isContextMemory(value.contextMemory) ||
+          (value.contextMemory.chat !== undefined &&
+            value.contextMemory.chat.summarizedMessageCount >
+              value.chatConversation.length) ||
+          value.contextMemory.agent.some(
+            (summary) =>
+              !Array.isArray(value.agentConversation) ||
+              summary.summarizedMessageCount > value.agentConversation.length,
+          )))
     ) {
       return false;
     }
@@ -898,7 +1071,10 @@ export class SessionStore {
         return false;
       }
     }
-    return !("lastInspector" in value) || this.isInspectorSnapshot(value.lastInspector);
+    return (
+      !("lastInspector" in value) ||
+      this.isInspectorSnapshot(value.lastInspector)
+    );
   }
 
   private isPreferences(value: unknown): value is ChatPreferences {
@@ -917,13 +1093,75 @@ export class SessionStore {
       "maxIterations" in value &&
       typeof value.maxIterations === "number" &&
       Number.isInteger(value.maxIterations) &&
-      (!("selectedModel" in value) || typeof value.selectedModel === "string") &&
+      (!("selectedModel" in value) ||
+        typeof value.selectedModel === "string") &&
       (!("temperature" in value) || typeof value.temperature === "number") &&
       (!("numPredict" in value) || typeof value.numPredict === "number") &&
       (!("reasoningEffort" in value) ||
         value.reasoningEffort === "low" ||
         value.reasoningEffort === "medium" ||
-        value.reasoningEffort === "high")
+        value.reasoningEffort === "high") &&
+      (!("autoCompactContext" in value) ||
+        typeof value.autoCompactContext === "boolean") &&
+      (!("contextCompactionThreshold" in value) ||
+        (typeof value.contextCompactionThreshold === "number" &&
+          Number.isFinite(value.contextCompactionThreshold) &&
+          value.contextCompactionThreshold >= 70 &&
+          value.contextCompactionThreshold <= 95)) &&
+      (!("reservedOutputTokens" in value) ||
+        (typeof value.reservedOutputTokens === "number" &&
+          Number.isInteger(value.reservedOutputTokens) &&
+          value.reservedOutputTokens >= 64 &&
+          value.reservedOutputTokens <= 32768)) &&
+      (!("summaryTokenBudget" in value) ||
+        (typeof value.summaryTokenBudget === "number" &&
+          Number.isInteger(value.summaryTokenBudget) &&
+          value.summaryTokenBudget >= 64 &&
+          value.summaryTokenBudget <= 2048))
+    );
+  }
+
+  private isContextMemory(value: unknown): value is ContextMemory {
+    return (
+      typeof value === "object" &&
+      value !== null &&
+      "schemaVersion" in value &&
+      value.schemaVersion === 1 &&
+      (!("chat" in value) ||
+        value.chat === undefined ||
+        this.isContextSummary(value.chat, false)) &&
+      "agent" in value &&
+      Array.isArray(value.agent) &&
+      value.agent.length <= 20 &&
+      value.agent.every((summary) => this.isContextSummary(summary, true))
+    );
+  }
+
+  private isContextSummary(
+    value: unknown,
+    requireWorkspace: boolean,
+  ): value is ContextSummary {
+    return (
+      typeof value === "object" &&
+      value !== null &&
+      "text" in value &&
+      typeof value.text === "string" &&
+      value.text.length > 0 &&
+      value.text.length <= 20000 &&
+      "summarizedMessageCount" in value &&
+      typeof value.summarizedMessageCount === "number" &&
+      Number.isInteger(value.summarizedMessageCount) &&
+      value.summarizedMessageCount >= 0 &&
+      "updatedAt" in value &&
+      typeof value.updatedAt === "number" &&
+      Number.isFinite(value.updatedAt) &&
+      (!requireWorkspace ||
+        ("workspaceUri" in value &&
+          typeof value.workspaceUri === "string" &&
+          value.workspaceUri.length <= 4096)) &&
+      (!("workspaceUri" in value) ||
+        (typeof value.workspaceUri === "string" &&
+          value.workspaceUri.length <= 4096))
     );
   }
 
@@ -935,7 +1173,9 @@ export class SessionStore {
       typeof value === "object" &&
       value !== null &&
       "role" in value &&
-      (value.role === "system" || value.role === "user" || value.role === "assistant") &&
+      (value.role === "system" ||
+        value.role === "user" ||
+        value.role === "assistant") &&
       "content" in value &&
       typeof value.content === "string" &&
       (!("thinking" in value) || typeof value.thinking === "string") &&
@@ -944,11 +1184,15 @@ export class SessionStore {
         (Array.isArray(value.attachments) &&
           value.attachments.length <= 12 &&
           value.attachments.every((item) =>
-            this.isAttachmentReference(item, sessionId))))
+            this.isAttachmentReference(item, sessionId),
+          )))
     );
   }
 
-  private isAgentMessage(value: unknown, sessionId: string): value is AgentMessage {
+  private isAgentMessage(
+    value: unknown,
+    sessionId: string,
+  ): value is AgentMessage {
     if (
       typeof value !== "object" ||
       value === null ||
@@ -961,17 +1205,23 @@ export class SessionStore {
       typeof value.content !== "string" ||
       ("thinking" in value && typeof value.thinking !== "string") ||
       ("name" in value && typeof value.name !== "string") ||
+      ("workspaceUri" in value &&
+        (typeof value.workspaceUri !== "string" ||
+          value.workspaceUri.length > 4096)) ||
       !this.isMessageMetadata(value) ||
       ("attachments" in value &&
         (!Array.isArray(value.attachments) ||
           value.attachments.length > 12 ||
           !value.attachments.every((item) =>
-            this.isAttachmentReference(item, sessionId))))
+            this.isAttachmentReference(item, sessionId),
+          )))
     ) {
       return false;
     }
 
-    if (!("tool_calls" in value)) {return true;}
+    if (!("tool_calls" in value)) {
+      return true;
+    }
     return (
       value.role === "assistant" &&
       Array.isArray(value.tool_calls) &&
@@ -996,7 +1246,9 @@ export class SessionStore {
     value: unknown,
     sessionId: string,
   ): value is AttachmentReference {
-    if (typeof value !== "object" || value === null) {return false;}
+    if (typeof value !== "object" || value === null) {
+      return false;
+    }
     const item = value as Record<string, unknown>;
     return (
       typeof item.id === "string" &&
@@ -1025,17 +1277,17 @@ export class SessionStore {
       Number.isInteger(item.estimatedContextCostTokens) &&
       item.estimatedContextCostTokens >= 0 &&
       (!("workspaceRelativePath" in item) ||
-        typeof item.workspaceRelativePath === "string" &&
-        item.workspaceRelativePath.length <= 2048 &&
-        !item.workspaceRelativePath.includes("\0")) &&
+        (typeof item.workspaceRelativePath === "string" &&
+          item.workspaceRelativePath.length <= 2048 &&
+          !item.workspaceRelativePath.includes("\0"))) &&
       (!("startLine" in item) ||
-        typeof item.startLine === "number" &&
-        Number.isInteger(item.startLine) &&
-        item.startLine > 0) &&
+        (typeof item.startLine === "number" &&
+          Number.isInteger(item.startLine) &&
+          item.startLine > 0)) &&
       (!("endLine" in item) ||
-        typeof item.endLine === "number" &&
-        Number.isInteger(item.endLine) &&
-        item.endLine > 0) &&
+        (typeof item.endLine === "number" &&
+          Number.isInteger(item.endLine) &&
+          item.endLine > 0)) &&
       (!("wasDirty" in item) || typeof item.wasDirty === "boolean")
     );
   }
@@ -1070,7 +1322,44 @@ export class SessionStore {
       "events" in value &&
       Array.isArray(value.events) &&
       value.events.every((event) => this.isInspectorEvent(event)) &&
-      (!("metrics" in value) || this.isMetrics(value.metrics))
+      (!("metrics" in value) || this.isMetrics(value.metrics)) &&
+      (!("contextAllocation" in value) ||
+        this.isContextAllocation(value.contextAllocation))
+    );
+  }
+
+  private isContextAllocation(value: unknown): value is ContextAllocation {
+    if (typeof value !== "object" || value === null) {
+      return false;
+    }
+    const item = value as Record<string, unknown>;
+    const numericFields = [
+      "contextLength",
+      "availableInputTokens",
+      "estimatedInputTokens",
+      "reservedOutputTokens",
+      "remainingTokens",
+      "utilization",
+      "systemTokens",
+      "toolDefinitionTokens",
+      "summaryTokens",
+      "recentMessageTokens",
+      "attachmentTokens",
+      "toolCallTokens",
+      "toolResultTokens",
+      "excludedMessageCount",
+    ];
+    return (
+      item.estimated === true &&
+      numericFields.every(
+        (field) =>
+          typeof item[field] === "number" &&
+          Number.isFinite(item[field]) &&
+          item[field] >= 0,
+      ) &&
+      (item.warning === undefined ||
+        item.warning === "near-limit" ||
+        item.warning === "over-limit")
     );
   }
 

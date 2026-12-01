@@ -42,10 +42,17 @@ export class ToolRegistry {
     }, ["path"]),
     this.definition("read_file", "Read a bounded UTF-8 text file.", {
       path: stringProperty("Workspace-relative file path."),
+      startLine: stringProperty("Optional 1-based inclusive first line; specify with endLine."),
+      endLine: stringProperty("Optional 1-based inclusive last line; specify with startLine."),
     }, ["path"]),
     this.definition("search_files", "Find workspace-relative file paths matching a glob pattern.", {
       pattern: stringProperty("Workspace-relative glob, for example src/**/*.ts."),
     }, ["pattern"]),
+    this.definition("search_code", "Search workspace files for a literal text string with bounded results.", {
+      query: stringProperty("Literal text to find; not a regular expression."),
+      filePattern: stringProperty("Optional workspace-relative glob, for example src/**/*.ts."),
+      maximumResults: stringProperty("Optional maximum number of matches, from 1 to 40."),
+    }, ["query"]),
     this.definition("create_directory", "Propose creating a workspace-relative directory.", {
       path: stringProperty("Workspace-relative directory path."),
     }, ["path"]),
@@ -77,10 +84,34 @@ export class ToolRegistry {
       return this.result(name, args.path, await this.workspace.listDirectory(args.path));
     }
     if (name === "read_file") {
-      return this.result(name, args.path, await this.workspace.readFile(args.path));
+      const startLine = this.optionalPositiveInteger(args.startLine, "startLine");
+      const endLine = this.optionalPositiveInteger(args.endLine, "endLine");
+      if ((startLine === undefined) !== (endLine === undefined)) {
+        throw new Error("Specify both startLine and endLine for a ranged file read.");
+      }
+      return this.result(
+        name,
+        args.path,
+        await this.workspace.readFileForAgent(args.path, startLine, endLine),
+      );
     }
     if (name === "search_files") {
       return this.result(name, args.pattern, await this.workspace.searchFiles(args.pattern));
+    }
+    if (name === "search_code") {
+      const maximumResults =
+        this.optionalPositiveInteger(args.maximumResults, "maximumResults") ?? 20;
+      const target = args.filePattern || "**/*";
+      return this.result(
+        name,
+        target,
+        await this.workspace.searchCode(
+          args.query,
+          target,
+          maximumResults,
+          signal,
+        ),
+      );
     }
 
     const operation = this.toOperation(name, args);
@@ -120,39 +151,55 @@ export class ToolRegistry {
     name: string,
     value: Record<string, unknown>,
   ): Record<string, string> {
-    const allowed: Record<string, string[]> = {
-      list_directory: ["path"],
-      read_file: ["path"],
-      search_files: ["pattern"],
-      create_directory: ["path"],
-      create_file: ["path", "content"],
-      edit_file: ["path", "oldText", "newText"],
+    const schema: Record<string, { required: string[]; optional: string[] }> = {
+      list_directory: { required: ["path"], optional: [] },
+      read_file: { required: ["path"], optional: ["startLine", "endLine"] },
+      search_files: { required: ["pattern"], optional: [] },
+      search_code: { required: ["query"], optional: ["filePattern", "maximumResults"] },
+      create_directory: { required: ["path"], optional: [] },
+      create_file: { required: ["path", "content"], optional: [] },
+      edit_file: { required: ["path", "oldText", "newText"], optional: [] },
     };
-    const keys = allowed[name];
-    if (!keys) {
+    const definition = schema[name];
+    if (!definition) {
       throw new Error(`Unknown tool: ${name}`);
     }
+    const keys = [...definition.required, ...definition.optional];
     if (
       Object.keys(value).some((key) => !keys.includes(key)) ||
-      keys.some((key) => typeof value[key] !== "string")
+      definition.required.some((key) => typeof value[key] !== "string") ||
+      definition.optional.some((key) =>
+        value[key] !== undefined && typeof value[key] !== "string",
+      )
     ) {
       throw new Error(`Invalid arguments for ${name}.`);
     }
     const args: Record<string, string> = {};
     for (const key of keys) {
       const item = value[key];
-      if (typeof item !== "string") {
-        throw new Error(`Argument ${key} for ${name} must be a string.`);
-      }
-      args[key] = item;
+      if (typeof item === "string") {args[key] = item;}
     }
-    if (name !== "list_directory" && args.path === "") {
+    if (name !== "list_directory" && name !== "search_code" && args.path === "") {
       throw new Error(`Argument path for ${name} must not be empty.`);
     }
     if (name === "edit_file" && args.oldText === "") {
       throw new Error("oldText must not be empty.");
     }
+    if (name === "search_code" && !args.query.trim()) {
+      throw new Error("Code search query must not be empty.");
+    }
     return args;
+  }
+
+  private optionalPositiveInteger(
+    value: string | undefined,
+    name: string,
+  ): number | undefined {
+    if (value === undefined) {return undefined;}
+    if (!/^[1-9]\d{0,7}$/.test(value)) {
+      throw new Error(`${name} must be a positive whole number.`);
+    }
+    return Number(value);
   }
 
   private toOperation(

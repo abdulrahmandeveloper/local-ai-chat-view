@@ -85,6 +85,25 @@
 						Include conversation history
 					</label>
 				</section>
+				<section class="settings-section" aria-labelledby="context-settings-heading">
+					<h3 id="context-settings-heading">Context management</h3>
+					<label class="checkbox-label" for="auto-compact-context">
+						<input id="auto-compact-context" type="checkbox" checked>
+						Automatically summarize older complete turns
+					</label>
+					<p class="settings-description">Summaries are stored separately from the transcript and injected only as untrusted reference context.</p>
+					<div class="settings-grid">
+						<label for="context-compaction-threshold">Compaction threshold (%)
+							<input id="context-compaction-threshold" type="number" min="70" max="95" step="1" value="85">
+						</label>
+						<label for="reserved-output-tokens">Reserved output tokens
+							<input id="reserved-output-tokens" type="number" min="64" max="32768" step="64" value="512">
+						</label>
+						<label for="summary-token-budget">Summary token budget
+							<input id="summary-token-budget" type="number" min="64" max="2048" step="32" value="256">
+						</label>
+					</div>
+				</section>
 				<section class="settings-section" aria-labelledby="agent-settings-heading">
 					<h3 id="agent-settings-heading">Agent</h3>
 					<label id="iterations-setting" for="max-iterations">Maximum agent iterations
@@ -143,6 +162,19 @@
 			<details class="inspector-section">
 				<summary>Performance metrics</summary>
 				<pre id="inspector-metrics">No request metrics yet.</pre>
+			</details>
+			<details class="inspector-section">
+				<summary>Context allocation and memory</summary>
+				<pre id="context-allocation">No context allocation yet.</pre>
+				<div class="context-memory-actions">
+					<button id="compact-context-button" class="button button--secondary" type="button">Compact context now</button>
+					<button id="clear-context-summary-button" class="button button--secondary" type="button">Clear summary</button>
+				</div>
+				<p id="context-memory-status" class="settings-description" role="status" aria-live="polite"></p>
+				<details id="context-summary-details" class="inspector-section" hidden>
+					<summary>Stored context summary</summary>
+					<pre id="context-summary-text"></pre>
+				</details>
 			</details>
 			<details class="inspector-section">
 				<summary>Execution timeline and raw stream</summary>

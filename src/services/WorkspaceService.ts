@@ -24,6 +24,12 @@ const MAX_FILE_BYTES = 256 * 1024;
 const MAX_ATTACHMENT_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_DIRECTORY_ENTRIES = 100;
 const MAX_SEARCH_RESULTS = 100;
+const MAX_CODE_SEARCH_FILES = 200;
+const MAX_CODE_SEARCH_RESULTS = 40;
+const MAX_CODE_SEARCH_BYTES = 8 * 1024 * 1024;
+const MAX_CODE_SEARCH_OUTPUT = 12000;
+const MAX_AGENT_READ_LINES = 200;
+const MAX_AGENT_READ_CHARS = 12000;
 const SENSITIVE_SEGMENTS = new Set([
   ".git",
   ".ssh",
@@ -39,20 +45,31 @@ const SENSITIVE_SEGMENTS = new Set([
 export class WorkspaceService {
   private readonly rootPath: string;
   private readonly rootUri: vscode.Uri;
+  private readonly excludedStorageRoot?: string;
 
-  constructor(private readonly folder: vscode.WorkspaceFolder) {
+  constructor(
+    private readonly folder: vscode.WorkspaceFolder,
+    excludedStorageRoot?: string,
+  ) {
     if (folder.uri.scheme !== "file") {
       throw new Error("Agent mode requires a local file-system workspace.");
     }
     this.rootPath = realpathSync(path.resolve(folder.uri.fsPath));
     this.rootUri = vscode.Uri.file(this.rootPath);
+    this.excludedStorageRoot = excludedStorageRoot
+      ? path.resolve(excludedStorageRoot)
+      : undefined;
   }
 
   async listDirectory(relativePath: string): Promise<string> {
     const uri = await this.resolvePath(relativePath, true);
     const entries = await vscode.workspace.fs.readDirectory(uri);
     const visibleEntries = entries
-      .filter(([name]) => !this.isSensitivePath(path.posix.join(relativePath, name)))
+      .filter(([name]) => {
+        const childPath = path.posix.join(relativePath, name);
+        return !this.isSensitivePath(childPath) &&
+          !this.isExcludedStoragePath(childPath);
+      })
       .slice(0, MAX_DIRECTORY_ENTRIES);
     const lines = visibleEntries
       .map(([name, type]) => {
@@ -88,6 +105,40 @@ export class WorkspaceService {
       throw new Error(`File exceeds the ${MAX_FILE_BYTES}-byte read limit.`);
     }
     return text;
+  }
+
+  async readFileForAgent(
+    relativePath: string,
+    startLine?: number,
+    endLine?: number,
+  ): Promise<string> {
+    if ((startLine === undefined) !== (endLine === undefined)) {
+      throw new Error("Specify both startLine and endLine for a ranged file read.");
+    }
+    if (
+      startLine !== undefined &&
+      endLine !== undefined &&
+      (startLine < 1 ||
+        endLine < startLine ||
+        endLine - startLine >= MAX_AGENT_READ_LINES)
+    ) {
+      throw new Error(`Line ranges must span between 1 and ${MAX_AGENT_READ_LINES} lines.`);
+    }
+    const text = await this.readFile(relativePath);
+    const lines = text.split(/\r?\n/);
+    const firstLine = startLine ?? 1;
+    const lastLine = Math.min(endLine ?? MAX_AGENT_READ_LINES, lines.length);
+    const selected = lines
+      .slice(firstLine - 1, lastLine)
+      .map((line, index) => `${firstLine + index}: ${line}`);
+    let result = selected.join("\n");
+    if (startLine === undefined && lines.length > MAX_AGENT_READ_LINES) {
+      result += `\n… file output limited to the first ${MAX_AGENT_READ_LINES} lines; request a startLine/endLine range for more.`;
+    }
+    if (result.length > MAX_AGENT_READ_CHARS) {
+      result = `${result.slice(0, MAX_AGENT_READ_CHARS)}\n… output truncated; request a narrower line range.`;
+    }
+    return result;
   }
 
   async readAttachmentFile(relativePath: string): Promise<Uint8Array> {
@@ -167,7 +218,10 @@ export class WorkspaceService {
     const candidates = new Map<string, "file" | "folder">();
     for (const uri of matches) {
       const relativePath = path.relative(this.rootPath, uri.fsPath).split(path.sep).join("/");
-      if (isSensitiveWorkspacePath(relativePath)) {continue;}
+      if (
+        isSensitiveWorkspacePath(relativePath) ||
+        this.isExcludedStoragePath(relativePath)
+      ) {continue;}
       try {
         await this.resolvePath(relativePath, true);
       } catch (error) {
@@ -195,17 +249,7 @@ export class WorkspaceService {
   }
 
   async searchFiles(pattern: string): Promise<string> {
-    if (
-      pattern.trim().length === 0 ||
-      pattern.length > 200 ||
-      pattern.includes("\0") ||
-      pattern.replace(/\\/g, "/").split("/").includes("..")
-    ) {
-      throw new Error("Search pattern must contain 1–200 characters.");
-    }
-    if (path.posix.isAbsolute(pattern) || path.win32.isAbsolute(pattern)) {
-      throw new Error("Search pattern must be workspace-relative.");
-    }
+    this.validateSearchPattern(pattern);
     const matches = await vscode.workspace.findFiles(
       new vscode.RelativePattern(this.rootUri, pattern),
       "**/{.git,.ssh,.aws,.azure,.gnupg}/**",
@@ -214,7 +258,7 @@ export class WorkspaceService {
     const safePaths: string[] = [];
     for (const uri of matches) {
       const relative = path.relative(this.rootPath, uri.fsPath);
-      if (this.isSensitivePath(relative)) {
+      if (this.isSensitivePath(relative) || this.isExcludedStoragePath(relative)) {
         continue;
       }
       try {
@@ -241,6 +285,105 @@ export class WorkspaceService {
       safePaths.push(`... search results truncated at ${MAX_SEARCH_RESULTS} paths.`);
     }
     return safePaths.join("\n");
+  }
+
+  async searchCode(
+    query: string,
+    filePattern = "**/*",
+    maximumResults = 20,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const literal = query.trim();
+    if (!literal || literal.length > 200 || literal.includes("\0")) {
+      throw new Error("Code search query must contain 1–200 characters.");
+    }
+    this.validateSearchPattern(filePattern);
+    if (!Number.isInteger(maximumResults) || maximumResults < 1 || maximumResults > 40) {
+      throw new Error("Code search result limit must be between 1 and 40.");
+    }
+    this.throwIfCancelled(signal);
+    const cancellation = new vscode.CancellationTokenSource();
+    const cancelSearch = (): void => cancellation.cancel();
+    signal?.addEventListener("abort", cancelSearch, { once: true });
+    if (signal?.aborted) {cancellation.cancel();}
+
+    try {
+      const matches = await vscode.workspace.findFiles(
+        new vscode.RelativePattern(this.rootUri, filePattern),
+        this.attachmentExcludeGlob(),
+        MAX_CODE_SEARCH_FILES,
+        cancellation.token,
+      );
+      const results: string[] = [];
+      let totalBytes = 0;
+      let outputLength = 0;
+      for (const uri of matches) {
+        this.throwIfCancelled(signal);
+        const relativePath = path.relative(this.rootPath, uri.fsPath);
+        if (this.isSensitivePath(relativePath) || this.isExcludedStoragePath(relativePath)) {
+          continue;
+        }
+        let safeUri: vscode.Uri;
+        try {
+          safeUri = await this.resolvePath(relativePath, true);
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            (error.message.includes("Symbolic links are blocked") ||
+              error.message.includes("sensitive workspace paths") ||
+              error.message.includes("session storage") ||
+              error.message.includes("does not exist"))
+          ) {
+            continue;
+          }
+          throw error;
+        }
+        const info = await vscode.workspace.fs.stat(safeUri);
+        if (
+          info.type & vscode.FileType.Directory ||
+          info.size > MAX_FILE_BYTES ||
+          totalBytes + info.size > MAX_CODE_SEARCH_BYTES
+        ) {
+          continue;
+        }
+        const bytes = await vscode.workspace.fs.readFile(safeUri);
+        totalBytes += bytes.byteLength;
+        if (bytes.includes(0)) {continue;}
+        let text: string;
+        try {
+          text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        } catch {
+          continue;
+        }
+        const lines = text.split(/\r?\n/);
+        const normalizedPath = relativePath.split(path.sep).join("/");
+        for (let index = 0; index < lines.length; index += 1) {
+          const line = lines[index];
+          const matchIndex = line.indexOf(literal);
+          if (matchIndex < 0) {continue;}
+          const start = Math.max(0, matchIndex - 60);
+          const end = Math.min(line.length, matchIndex + literal.length + 100);
+          const excerpt =
+            `${start > 0 ? "…" : ""}${line.slice(start, end)}${end < line.length ? "…" : ""}`;
+          const result = `${normalizedPath}:${index + 1}: ${excerpt}`;
+          if (outputLength + result.length + 1 > MAX_CODE_SEARCH_OUTPUT) {
+            results.push("… code search output truncated at the configured character limit.");
+            return results.join("\n");
+          }
+          results.push(result);
+          outputLength += result.length + 1;
+          if (results.length >= maximumResults) {
+            results.push(`… results limited to ${maximumResults} matches.`);
+            return results.join("\n");
+          }
+        }
+      }
+      if (results.length === 0) {return "No matching code found in the bounded workspace search.";}
+      return results.join("\n");
+    } finally {
+      signal?.removeEventListener("abort", cancelSearch);
+      cancellation.dispose();
+    }
   }
 
   async prepareModification(
@@ -413,6 +556,9 @@ export class WorkspaceService {
     if (this.isSensitivePath(normalized)) {
       throw new Error("Access to sensitive workspace paths is blocked.");
     }
+    if (this.isExcludedStoragePath(normalized)) {
+      throw new Error("Access to session storage from Agent tools is blocked.");
+    }
     const targetPath = path.resolve(this.rootPath, ...segments);
     const relative = path.relative(this.rootPath, targetPath);
     if (
@@ -475,6 +621,30 @@ export class WorkspaceService {
 
   private isSensitivePath(value: string): boolean {
     return isSensitiveWorkspacePath(value);
+  }
+
+  private isExcludedStoragePath(value: string): boolean {
+    if (!this.excludedStorageRoot) {return false;}
+    const candidate = path.resolve(this.rootPath, value);
+    const relative = path.relative(this.excludedStorageRoot, candidate);
+    return relative === "" ||
+      (!path.isAbsolute(relative) &&
+        relative !== ".." &&
+        !relative.startsWith(`..${path.sep}`));
+  }
+
+  private validateSearchPattern(pattern: string): void {
+    if (
+      pattern.trim().length === 0 ||
+      pattern.length > 200 ||
+      pattern.includes("\0") ||
+      pattern.replace(/\\/g, "/").split("/").includes("..")
+    ) {
+      throw new Error("Search pattern must contain 1–200 characters.");
+    }
+    if (path.posix.isAbsolute(pattern) || path.win32.isAbsolute(pattern)) {
+      throw new Error("Search pattern must be workspace-relative.");
+    }
   }
 
   private attachmentExcludePatterns(): string[] {

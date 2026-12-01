@@ -16,8 +16,19 @@ import {
   MAX_SESSION_ATTACHMENT_COUNT,
 } from "../attachments/AttachmentStore";
 import { AgentService } from "../agent/AgentService";
-import { selectChatContext } from "../agent/contextBudget";
-import { ApprovalHandler, ToolApprovalRequest, ToolRegistry } from "../agent/ToolRegistry";
+import {
+  contextOverflowError,
+  contextSummaryMarker,
+  estimateAgentContextAllocation,
+  estimateChatContextAllocation,
+  selectChatContext,
+} from "../agent/contextBudget";
+import { ContextCompactor } from "../agent/ContextCompactor";
+import {
+  ApprovalHandler,
+  ToolApprovalRequest,
+  ToolRegistry,
+} from "../agent/ToolRegistry";
 import { WorkspaceService } from "../services/WorkspaceService";
 import {
   OllamaInferenceStats,
@@ -35,6 +46,9 @@ import {
   ChatPreferences,
   ChatSessionSummary,
   ChatStatus,
+  ContextAllocation,
+  ContextMemory,
+  ContextSummary,
   ConversationMessage,
   ExtensionResponse,
   ExecutionPhase,
@@ -90,6 +104,13 @@ interface PendingApproval {
   abortHandler: () => void;
 }
 
+interface ContextCompactionCandidate {
+  messages: Array<ConversationMessage | AgentMessage>;
+  offsets: number[];
+  summary?: ContextSummary;
+  workspaceUri?: string;
+}
+
 interface ChatSession extends PersistedSession {
   chatConversation: ConversationMessage[];
   agentConversation: AgentMessage[];
@@ -103,7 +124,10 @@ const ATTACHMENT_SYSTEM_PROMPT =
 export class ChatViewProvider implements vscode.WebviewViewProvider {
   static readonly viewType = "local-ai-chat-view.chatView";
   private readonly ollamaService = new OllamaService();
-  private readonly modelCapabilityService = new ModelCapabilityService(this.ollamaService);
+  private readonly contextCompactor = new ContextCompactor(this.ollamaService);
+  private readonly modelCapabilityService = new ModelCapabilityService(
+    this.ollamaService,
+  );
   private readonly activeRequests = new Map<string, ActiveRequest>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private readonly acceptedRequestIds = new Set<string>();
@@ -113,6 +137,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     mode: "chat",
     systemPrompt: "",
     numCtx: 4096,
+    autoCompactContext: true,
+    contextCompactionThreshold: 85,
+    reservedOutputTokens: 512,
+    summaryTokenBudget: 256,
     historyEnabled: true,
     maxIterations: AgentService.defaultMaxIterations,
   };
@@ -136,6 +164,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private storageChangeInProgress = false;
   private externalStorageHandling = false;
   private attachmentMutationInProgress = false;
+  private contextCompactionInProgress = false;
+  private contextCompactionController?: AbortController;
 
   private readonly globalStoragePath: string;
   private sessionStore: SessionStore;
@@ -157,7 +187,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     };
     this.currentSession = this.createSession();
     this.windowStateListener = vscode.window.onDidChangeWindowState((state) => {
-      if (!state.focused) {return;}
+      if (!state.focused) {
+        return;
+      }
       void this.refreshSessionSummaries()
         .then(async () => {
           if (this.currentView) {
@@ -165,22 +197,33 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             await this.postState(this.currentView);
           }
         })
-        .catch((error: unknown) => console.error("Unable to refresh session history.", error));
+        .catch((error: unknown) =>
+          console.error("Unable to refresh session history.", error),
+        );
     });
-    this.configurationListener = vscode.workspace.onDidChangeConfiguration((event) => {
-      if (
-        this.disposed ||
-        this.storageChangeInProgress ||
-        !event.affectsConfiguration("localAI.sessions.storagePath")
-      ) {
-        return;
-      }
-      const configuredPath = this.readGlobalStorageSetting();
-      if (configuredPath === this.storageConfiguredPath) {return;}
-      void this.handleExternalStorageSettingChange(configuredPath).catch((error: unknown) => {
-        console.error("Unable to apply the changed global session storage setting.", error);
-      });
-    });
+    this.configurationListener = vscode.workspace.onDidChangeConfiguration(
+      (event) => {
+        if (
+          this.disposed ||
+          this.storageChangeInProgress ||
+          !event.affectsConfiguration("localAI.sessions.storagePath")
+        ) {
+          return;
+        }
+        const configuredPath = this.readGlobalStorageSetting();
+        if (configuredPath === this.storageConfiguredPath) {
+          return;
+        }
+        void this.handleExternalStorageSettingChange(configuredPath).catch(
+          (error: unknown) => {
+            console.error(
+              "Unable to apply the changed global session storage setting.",
+              error,
+            );
+          },
+        );
+      },
+    );
   }
 
   async initialize(): Promise<void> {
@@ -194,7 +237,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (location.isDefault) {
         await mkdir(location.path, { recursive: true, mode: 0o700 });
       }
-      const canonicalPath = await canonicalizeExistingStorageDirectory(location.path);
+      const canonicalPath = await canonicalizeExistingStorageDirectory(
+        location.path,
+      );
       location = { ...location, path: canonicalPath };
       this.sessionStore = new SessionStore(canonicalPath);
       const index = await this.sessionStore.initialize();
@@ -213,7 +258,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         available: false,
         error: this.errorMessage(error),
       };
-      console.error("Session storage is unavailable; no fallback directory will be used.", error);
+      console.error(
+        "Session storage is unavailable; no fallback directory will be used.",
+        error,
+      );
     }
   }
 
@@ -227,7 +275,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.currentSession = this.createSession(fallbackPreferences);
       return;
     }
-    const lease = await this.sessionStore.acquireSessionLock(index.lastSessionId);
+    const lease = await this.sessionStore.acquireSessionLock(
+      index.lastSessionId,
+    );
     let stored: PersistedSession | undefined;
     try {
       stored = await this.sessionStore.loadSession(index.lastSessionId);
@@ -255,11 +305,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private readGlobalStorageSetting(): string {
-    if (this.storagePathOverride !== undefined) {return this.storagePathOverride;}
+    if (this.storagePathOverride !== undefined) {
+      return this.storagePathOverride;
+    }
     const inspected = vscode.workspace
       .getConfiguration("localAI.sessions")
       .inspect<string>("storagePath");
-    return typeof inspected?.globalValue === "string" ? inspected.globalValue : "";
+    return typeof inspected?.globalValue === "string"
+      ? inspected.globalValue
+      : "";
   }
 
   private async browseSessionStorage(view: vscode.WebviewView): Promise<void> {
@@ -273,7 +327,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           : {}),
         openLabel: "Select session storage directory",
       });
-      if (!selection?.[0]) {return;}
+      if (!selection?.[0]) {
+        return;
+      }
       await this.post(view, {
         type: "sessionStoragePathSelected",
         path: selection[0].fsPath,
@@ -292,8 +348,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (!this.storageInfo.available) {
         throw new Error(this.storageUnavailableMessage());
       }
-      const opened = await vscode.env.openExternal(vscode.Uri.file(this.storageInfo.path));
-      if (!opened) {throw new Error("VS Code could not open the session storage folder.");}
+      const opened = await vscode.env.openExternal(
+        vscode.Uri.file(this.storageInfo.path),
+      );
+      if (!opened) {
+        throw new Error("VS Code could not open the session storage folder.");
+      }
     } catch (error) {
       await this.post(view, {
         type: "sessionStorageOperation",
@@ -332,7 +392,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         await this.post(view, {
           type: "sessionStorageOperation",
           state: "cancelled",
-          message: "Storage changes were cancelled. Your selection is unchanged.",
+          message:
+            "Storage changes were cancelled. Your selection is unchanged.",
         });
         return;
       }
@@ -346,7 +407,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       });
     } catch (error) {
       const message = this.errorMessage(error);
-      console.error("Unable to apply the selected session storage location.", error);
+      console.error(
+        "Unable to apply the selected session storage location.",
+        error,
+      );
       await this.post(view, {
         type: "sessionStorageOperation",
         state: "failed",
@@ -383,7 +447,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (location.isDefault) {
       await mkdir(location.path, { recursive: true, mode: 0o700 });
     }
-    const canonicalPath = await canonicalizeExistingStorageDirectory(location.path);
+    const canonicalPath = await canonicalizeExistingStorageDirectory(
+      location.path,
+    );
     location = { ...location, path: canonicalPath };
     const configuredPath = location.isDefault ? "" : canonicalPath;
 
@@ -393,9 +459,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       location.isDefault === this.storageInfo.isDefault
     ) {
       if (configuredPath !== this.storageConfiguredPath) {
-        await this.sessionStore.commitStorageSwitchWithoutMigration(async () => {
-          await this.writeGlobalStoragePath(configuredPath, isDefault);
-        });
+        await this.sessionStore.commitStorageSwitchWithoutMigration(
+          async () => {
+            await this.writeGlobalStoragePath(configuredPath, isDefault);
+          },
+        );
       }
       await this.refreshSessionSummaries();
       await this.postSessions(view);
@@ -407,24 +475,41 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     await destination.initialize();
 
     const choices = [
-      { label: "Move existing sessions", description: "Copy and verify them, then remove the originals.", action: "move" },
-      { label: "Copy existing sessions", description: "Keep the originals in the current directory.", action: "copy" },
-      { label: "Use the new directory without migrating existing sessions", description: "Leave existing sessions in their current directory.", action: "none" },
+      {
+        label: "Move existing sessions",
+        description: "Copy and verify them, then remove the originals.",
+        action: "move",
+      },
+      {
+        label: "Copy existing sessions",
+        description: "Keep the originals in the current directory.",
+        action: "copy",
+      },
+      {
+        label: "Use the new directory without migrating existing sessions",
+        description: "Leave existing sessions in their current directory.",
+        action: "none",
+      },
       { label: "Cancel", action: "cancel" },
     ] as const;
     const availableChoices = this.storageReady
       ? choices
-      : choices.filter((choice) => choice.action === "none" || choice.action === "cancel");
+      : choices.filter(
+          (choice) => choice.action === "none" || choice.action === "cancel",
+        );
     await this.post(view, {
       type: "sessionStorageOperation",
       state: "progress",
-      message: "Choose whether to move, copy, or leave existing sessions in place.",
+      message:
+        "Choose whether to move, copy, or leave existing sessions in place.",
     });
     const selected = await vscode.window.showQuickPick(availableChoices, {
       placeHolder: "Choose how to change the session storage directory",
       ignoreFocusOut: true,
     });
-    if (!selected || selected.action === "cancel") {return { applied: false };}
+    if (!selected || selected.action === "cancel") {
+      return { applied: false };
+    }
     await this.post(view, {
       type: "sessionStorageOperation",
       state: "progress",
@@ -441,7 +526,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.currentSessionLease = undefined;
 
     let settingCommitted = false;
-    let destinationIndex: Awaited<ReturnType<SessionStore["initialize"]>> | undefined;
+    let destinationIndex:
+      | Awaited<ReturnType<SessionStore["initialize"]>>
+      | undefined;
     const commitStoragePath = async () => {
       destinationIndex = await destination.initialize();
       await this.writeGlobalStoragePath(configuredPath, isDefault);
@@ -459,7 +546,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           selected.action === "move",
         );
       } else if (selected.action === "none" && this.storageReady) {
-        await previousStore.commitStorageSwitchWithoutMigration(commitStoragePath);
+        await previousStore.commitStorageSwitchWithoutMigration(
+          commitStoragePath,
+        );
       } else {
         await commitStoragePath();
       }
@@ -475,15 +564,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.agentWorkspace = undefined;
       this.currentSession = this.createSession(previousPreferences);
       await this.restoreSessionFromIndex(
-        destinationIndex ?? await destination.initialize(),
+        destinationIndex ?? (await destination.initialize()),
         previousPreferences,
       );
       await this.refreshSessionSummaries();
       await this.postSessions(view);
       await this.postState(view);
-      const warning = migration.originalCleanupErrors.length > 0
-        ? `Some original session files could not be removed: ${migration.originalCleanupErrors.join("; ")}`
-        : undefined;
+      const warning =
+        migration.originalCleanupErrors.length > 0
+          ? `Some original session files could not be removed: ${migration.originalCleanupErrors.join("; ")}`
+          : undefined;
       return { applied: true, ...(warning ? { warning } : {}) };
     } catch (error) {
       if (!settingCommitted) {
@@ -492,8 +582,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.storageReady = previousStorageReady;
         this.storageConfiguredPath = previousConfiguredPath;
         if (previousStorageReady && previousLease) {
-          this.currentSessionLease = await previousStore.acquireSessionLock(this.currentSession.id);
-          if (!this.currentSessionLease) {this.currentSession.readOnly = true;}
+          this.currentSessionLease = await previousStore.acquireSessionLock(
+            this.currentSession.id,
+          );
+          if (!this.currentSessionLease) {
+            this.currentSession.readOnly = true;
+          }
         }
       } else {
         this.sessionStore = destination;
@@ -536,7 +630,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.storageChangeInProgress ||
       this.externalStorageHandling ||
       requestedPath === this.storageConfiguredPath
-    ) {return;}
+    ) {
+      return;
+    }
     this.externalStorageHandling = true;
     try {
       await this.processExternalStorageSettingChange(requestedPath);
@@ -550,7 +646,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       ) {
         void this.handleExternalStorageSettingChange(latestPath).catch(
           (error: unknown) =>
-            console.error("Unable to apply the latest global session storage setting.", error),
+            console.error(
+              "Unable to apply the latest global session storage setting.",
+              error,
+            ),
         );
       }
     }
@@ -574,17 +673,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         );
         return;
       }
-      if (this.readGlobalStorageSetting() !== requestedPath) {return;}
+      if (this.readGlobalStorageSetting() !== requestedPath) {
+        return;
+      }
       await this.followGlobalStoragePath(requestedPath);
       return;
     }
 
-    if (this.readGlobalStorageSetting() !== requestedPath) {return;}
+    if (this.readGlobalStorageSetting() !== requestedPath) {
+      return;
+    }
     await this.followGlobalStoragePath(requestedPath);
   }
 
   private async followGlobalStoragePath(configuredPath: string): Promise<void> {
-    if (this.storageChangeInProgress) {return;}
+    if (this.storageChangeInProgress) {
+      return;
+    }
     this.storageChangeInProgress = true;
     try {
       await this.applyGlobalStoragePath(configuredPath);
@@ -595,7 +700,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private async applyGlobalStoragePath(configuredPath: string): Promise<void> {
     await this.waitForActiveRequests();
-    if (this.storageReady) {await this.flushSessionSave();}
+    if (this.storageReady) {
+      await this.flushSessionSave();
+    }
     await this.sessionStore.releaseSessionLock(this.currentSessionLease);
     this.currentSessionLease = undefined;
 
@@ -607,7 +714,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (location.isDefault) {
         await mkdir(location.path, { recursive: true, mode: 0o700 });
       }
-      const canonicalPath = await canonicalizeExistingStorageDirectory(location.path);
+      const canonicalPath = await canonicalizeExistingStorageDirectory(
+        location.path,
+      );
       const nextStore = new SessionStore(canonicalPath);
       const index = await nextStore.initialize();
       this.sessionStore = nextStore;
@@ -631,7 +740,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         error: this.errorMessage(error),
       };
       this.currentSession = this.createSession();
-      console.error("The configured global session storage is unavailable.", error);
+      console.error(
+        "The configured global session storage is unavailable.",
+        error,
+      );
     }
     if (this.currentView) {
       await this.post(this.currentView, {
@@ -688,17 +800,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.currentView = webviewView;
     const mediaUri = vscode.Uri.joinPath(this.extensionUri, "media");
     const distUri = vscode.Uri.joinPath(this.extensionUri, "dist");
-    const listener = webviewView.webview.onDidReceiveMessage((message: unknown) => {
-      void this.handleMessage(webviewView, message).catch(async (error: unknown) => {
-        console.error("Unable to handle a chat webview message.", error);
-        await this.postSessionError(webviewView, this.errorMessage(error));
-      });
-    });
+    const listener = webviewView.webview.onDidReceiveMessage(
+      (message: unknown) => {
+        void this.handleMessage(webviewView, message).catch(
+          async (error: unknown) => {
+            console.error("Unable to handle a chat webview message.", error);
+            await this.postSessionError(webviewView, this.errorMessage(error));
+          },
+        );
+      },
+    );
     const visibilityListener = webviewView.onDidChangeVisibility(() => {
       if (webviewView.visible) {
         void this.refreshSessionSummaries()
           .then(() => this.postState(webviewView))
-          .catch((error: unknown) => console.error("Unable to restore chat state.", error));
+          .catch((error: unknown) =>
+            console.error("Unable to restore chat state.", error),
+          );
       }
     });
 
@@ -738,7 +856,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.attachActiveEditor(view, true);
     } else {
       await this.addAttachment(view, () =>
-        this.attachmentService.attachClipboardText(this.currentSession.id));
+        this.attachmentService.attachClipboardText(this.currentSession.id),
+      );
     }
   }
 
@@ -746,7 +865,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     webviewView: vscode.WebviewView,
     message: unknown,
   ): Promise<void> {
-    if (this.currentView !== webviewView) {return;}
+    if (this.currentView !== webviewView) {
+      return;
+    }
     if (!this.isRecord(message) || typeof message.type !== "string") {
       return;
     }
@@ -781,16 +902,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         request.type === "switchSession" ||
         request.type === "changeSessionStorage")
     ) {
-      await this.postSessionError(webviewView, "Wait for the attachment operation to finish.");
+      await this.postSessionError(
+        webviewView,
+        "Wait for the attachment operation to finish.",
+      );
       return;
     }
 
     if (request.type === "webviewReady") {
-      if (this.storageReady) {await this.refreshSessionSummaries();}
+      if (this.storageReady) {
+        await this.refreshSessionSummaries();
+      }
       await this.refreshModels(webviewView);
       await this.postState(webviewView);
     } else if (request.type === "getSessionStorageInfo") {
-      await this.post(webviewView, { type: "sessionStorageInfo", info: this.storageInfo });
+      await this.post(webviewView, {
+        type: "sessionStorageInfo",
+        info: this.storageInfo,
+      });
     } else if (request.type === "browseSessionStorage") {
       await this.browseSessionStorage(webviewView);
     } else if (request.type === "openSessionStorage") {
@@ -803,11 +932,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       );
     } else if (request.type === "updatePreferences") {
       if (!this.storageReady) {
-        await this.postSessionError(webviewView, this.storageUnavailableMessage());
+        await this.postSessionError(
+          webviewView,
+          this.storageUnavailableMessage(),
+        );
         return;
       }
       if (this.currentSession.readOnly) {
-        await this.postSessionError(webviewView, "This session is open read-only in another VS Code window.");
+        await this.postSessionError(
+          webviewView,
+          "This session is open read-only in another VS Code window.",
+        );
         return;
       }
       const selectedModelChanged =
@@ -815,14 +950,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.preferences = request.preferences;
       this.scheduleSessionSave();
       if (request.preferences.selectedModel && selectedModelChanged) {
-        void this.loadModelCapabilities(webviewView, request.preferences.selectedModel);
+        void this.loadModelCapabilities(
+          webviewView,
+          request.preferences.selectedModel,
+        );
       }
     } else if (request.type === "getModels") {
       await this.refreshModels(webviewView);
     } else if (request.type === "getModelCapabilities") {
       await this.loadModelCapabilities(webviewView, request.model);
     } else if (!this.storageReady) {
-      await this.postSessionError(webviewView, this.storageUnavailableMessage());
+      await this.postSessionError(
+        webviewView,
+        this.storageUnavailableMessage(),
+      );
     } else if (request.type === "listSessions") {
       await this.refreshSessionSummaries();
       await this.postSessions(webviewView);
@@ -832,20 +973,36 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.postSessions(webviewView, request.query);
     } else if (request.type === "cancel") {
       this.cancelRequest(request.requestId, webviewView);
+    } else if (request.type === "compactContext") {
+      await this.compactCurrentContext(webviewView);
+    } else if (request.type === "clearContextSummary") {
+      await this.clearContextSummary(webviewView);
+    } else if (request.type === "cancelContextCompaction") {
+      this.contextCompactionController?.abort();
     } else if (request.type === "approveTool") {
       this.resolveApproval(request.approvalId, request.approved, webviewView);
     } else if (request.type === "newConversation") {
       if (this.activeRequests.size > 0) {
-        await this.postSessionError(webviewView, "Stop or finish the active request before starting a new conversation.");
+        await this.postSessionError(
+          webviewView,
+          "Stop or finish the active request before starting a new conversation.",
+        );
         return;
       }
       await this.flushSessionSave();
-      if (this.currentView !== webviewView) {return;}
-      if (this.hasCurrentConversation()) {await this.startNewSession();}
+      if (this.currentView !== webviewView) {
+        return;
+      }
+      if (this.hasCurrentConversation()) {
+        await this.startNewSession();
+      }
       await this.postState(webviewView);
     } else if (request.type === "switchSession") {
       if (this.activeRequests.size > 0) {
-        await this.postSessionError(webviewView, "Stop or finish the active request before switching conversations.");
+        await this.postSessionError(
+          webviewView,
+          "Stop or finish the active request before switching conversations.",
+        );
         return;
       }
       await this.switchSession(request.sessionId, webviewView);
@@ -867,8 +1024,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         request.payload,
         request.attachmentIds,
       );
-    } else if (request.type === "attachFiles" || request.type === "attachImages") {
-      await this.browseAttachments(webviewView, request.type === "attachImages");
+    } else if (
+      request.type === "attachFiles" ||
+      request.type === "attachImages"
+    ) {
+      await this.browseAttachments(
+        webviewView,
+        request.type === "attachImages",
+      );
     } else if (request.type === "attachFolder") {
       await this.browseAttachmentFolder(webviewView);
     } else if (request.type === "attachActiveEditor") {
@@ -877,7 +1040,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.attachActiveEditor(webviewView, true);
     } else if (request.type === "attachClipboardText") {
       await this.addAttachment(webviewView, () =>
-        this.attachmentService.attachClipboardText(this.currentSession.id));
+        this.attachmentService.attachClipboardText(this.currentSession.id),
+      );
     } else if (request.type === "attachDroppedFiles") {
       await this.attachDroppedFiles(webviewView, request.files);
     } else if (request.type === "attachWorkspacePath") {
@@ -908,7 +1072,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     try {
       const models = await this.ollamaService.getModels(controller.signal);
-      if (controller.signal.aborted || this.disposed) {return;}
+      if (controller.signal.aborted || this.disposed) {
+        return;
+      }
       this.models = models;
       this.modelCapabilityService.updateModels(models);
       await this.post(webviewView, {
@@ -934,10 +1100,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             : "Ollama is running, but no models are installed.",
       });
     } catch (error) {
-      if (controller.signal.aborted || this.disposed) {return;}
+      if (controller.signal.aborted || this.disposed) {
+        return;
+      }
       this.models = [];
       const requestActive = this.activeRequests.size > 0;
-      if (!requestActive) {this.status = "disconnected";}
+      if (!requestActive) {
+        this.status = "disconnected";
+      }
       await this.post(webviewView, { type: "models", models: [] });
       await this.post(webviewView, {
         type: "status",
@@ -962,25 +1132,46 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.modelCapabilitiesFor = modelName;
         this.modelCapabilities = capabilities;
       }
-      await this.post(view, { type: "modelCapabilities", model: modelName, capabilities });
+      await this.post(view, {
+        type: "modelCapabilities",
+        model: modelName,
+        capabilities,
+      });
       return;
     }
     try {
       const capabilities = await this.modelCapabilityService.get(model);
-      if (this.preferences.selectedModel === modelName || !this.preferences.selectedModel) {
+      if (
+        this.preferences.selectedModel === modelName ||
+        !this.preferences.selectedModel
+      ) {
         this.modelCapabilitiesFor = modelName;
         this.modelCapabilities = capabilities;
       }
-      await this.post(view, { type: "modelCapabilities", model: modelName, capabilities });
+      await this.post(view, {
+        type: "modelCapabilities",
+        model: modelName,
+        capabilities,
+      });
       await this.postState(view);
     } catch (error) {
       const capabilities: ModelCapabilities = { status: "unknown" };
-      if (this.preferences.selectedModel === modelName || !this.preferences.selectedModel) {
+      if (
+        this.preferences.selectedModel === modelName ||
+        !this.preferences.selectedModel
+      ) {
         this.modelCapabilitiesFor = modelName;
         this.modelCapabilities = capabilities;
       }
-      await this.post(view, { type: "modelCapabilities", model: modelName, capabilities });
-      console.error(`Unable to inspect capabilities for Ollama model "${modelName}".`, error);
+      await this.post(view, {
+        type: "modelCapabilities",
+        model: modelName,
+        capabilities,
+      });
+      console.error(
+        `Unable to inspect capabilities for Ollama model "${modelName}".`,
+        error,
+      );
     }
   }
 
@@ -998,14 +1189,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           : {}),
         openLabel: imagesOnly ? "Attach images" : "Attach files",
       });
-      if (!selection?.length) {return;}
+      if (!selection?.length) {
+        return;
+      }
       const service = this.attachmentService;
       await this.addAttachments(
         view,
         selection.map((uri) => async () => {
-          const reference = await service.attachLocalFile(this.currentSession.id, uri);
+          const reference = await service.attachLocalFile(
+            this.currentSession.id,
+            uri,
+          );
           if (imagesOnly && reference.kind !== "image") {
-            await this.sessionStore.attachmentStore.remove(this.currentSession.id, reference.id);
+            await this.sessionStore.attachmentStore.remove(
+              this.currentSession.id,
+              reference.id,
+            );
             throw new Error(`"${reference.name}" is not a supported image.`);
           }
           return reference;
@@ -1026,9 +1225,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         canSelectMany: false,
         openLabel: "Attach folder tree",
       });
-      if (!selection?.[0]) {return;}
+      if (!selection?.[0]) {
+        return;
+      }
       await this.addAttachment(view, () =>
-        this.attachmentService.attachLocalFolder(this.currentSession.id, selection[0]));
+        this.attachmentService.attachLocalFolder(
+          this.currentSession.id,
+          selection[0],
+        ),
+      );
     } catch (error) {
       await this.postAttachmentError(view, error);
     }
@@ -1040,7 +1245,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   ): Promise<void> {
     const editor = vscode.window.activeTextEditor;
     if (!editor) {
-      await this.postAttachmentError(view, new Error("Open a text editor before attaching its contents."));
+      await this.postAttachmentError(
+        view,
+        new Error("Open a text editor before attaching its contents."),
+      );
       return;
     }
     await this.addAttachment(view, () =>
@@ -1048,7 +1256,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.currentSession.id,
         editor.document,
         selectionOnly ? editor.selection : undefined,
-      ));
+      ),
+    );
   }
 
   private async attachDroppedFiles(
@@ -1058,7 +1267,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const service = this.attachmentService;
     await this.addAttachments(
       view,
-      files.map((file) => () => service.attachDroppedFile(this.currentSession.id, file)),
+      files.map(
+        (file) => () => service.attachDroppedFile(this.currentSession.id, file),
+      ),
     );
   }
 
@@ -1074,24 +1285,41 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     create: Array<() => Promise<AttachmentReference>>,
   ): Promise<void> {
     if (this.currentSession.readOnly) {
-      await this.postAttachmentError(view, new Error("This session is read-only in another VS Code window."));
+      await this.postAttachmentError(
+        view,
+        new Error("This session is read-only in another VS Code window."),
+      );
       return;
     }
     if (!this.storageReady) {
-      await this.postAttachmentError(view, new Error(this.storageUnavailableMessage()));
+      await this.postAttachmentError(
+        view,
+        new Error(this.storageUnavailableMessage()),
+      );
       return;
     }
     if (this.activeRequests.size > 0 || this.storageChangeInProgress) {
-      await this.postAttachmentError(view, new Error("Stop the active request or storage operation before changing attachments."));
+      await this.postAttachmentError(
+        view,
+        new Error(
+          "Stop the active request or storage operation before changing attachments.",
+        ),
+      );
       return;
     }
     if (this.attachmentMutationInProgress) {
-      await this.postAttachmentError(view, new Error("An attachment operation is already in progress."));
+      await this.postAttachmentError(
+        view,
+        new Error("An attachment operation is already in progress."),
+      );
       return;
     }
     const pending = this.currentSession.pendingAttachments ?? [];
     try {
-      this.attachmentService.validatePendingCount(pending.length, create.length);
+      this.attachmentService.validatePendingCount(
+        pending.length,
+        create.length,
+      );
     } catch (error) {
       await this.postAttachmentError(view, error);
       return;
@@ -1105,12 +1333,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       for (const createAttachment of create) {
         const reference = await createAttachment();
         const existing = this.sessionAttachmentReferences();
-        const totalBytes = existing.reduce((sum, item) => sum + item.sizeBytes, 0);
+        const totalBytes = existing.reduce(
+          (sum, item) => sum + item.sizeBytes,
+          0,
+        );
         if (
           existing.length >= MAX_SESSION_ATTACHMENT_COUNT ||
           totalBytes + reference.sizeBytes > MAX_SESSION_ATTACHMENT_BYTES
         ) {
-          await this.sessionStore.attachmentStore.remove(this.currentSession.id, reference.id);
+          await this.sessionStore.attachmentStore.remove(
+            this.currentSession.id,
+            reference.id,
+          );
           throw new Error(
             `This session is limited to ${MAX_SESSION_ATTACHMENT_COUNT} attachments and ${MAX_SESSION_ATTACHMENT_BYTES / (1024 * 1024)} MiB of attachment data.`,
           );
@@ -1140,10 +1374,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         try {
           await this.persistCurrentSession();
           committed = true;
-          if (view) {await this.postState(view);}
+          if (view) {
+            await this.postState(view);
+          }
         } catch (saveError) {
-          const newReferences = (this.currentSession.pendingAttachments ?? [])
-            .filter((item) => !originalPending.some((previous) => previous.id === item.id));
+          const newReferences = (
+            this.currentSession.pendingAttachments ?? []
+          ).filter(
+            (item) =>
+              !originalPending.some((previous) => previous.id === item.id),
+          );
           const cleanupErrors: string[] = [];
           for (const reference of newReferences) {
             try {
@@ -1175,12 +1415,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     attachmentId: string,
   ): Promise<void> {
     if (this.activeRequests.size > 0 || this.currentSession.readOnly) {
-      await this.postAttachmentError(view, new Error("Attachments cannot be changed while this session is busy or read-only."));
+      await this.postAttachmentError(
+        view,
+        new Error(
+          "Attachments cannot be changed while this session is busy or read-only.",
+        ),
+      );
       return;
     }
     const pending = this.currentSession.pendingAttachments ?? [];
     const index = pending.findIndex((item) => item.id === attachmentId);
-    if (index < 0) {return;}
+    if (index < 0) {
+      return;
+    }
     const reference = pending[index];
     let persisted = false;
     try {
@@ -1193,7 +1440,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         attachments: pending,
       });
       await this.postState(view);
-      await this.sessionStore.attachmentStore.remove(this.currentSession.id, attachmentId);
+      await this.sessionStore.attachmentStore.remove(
+        this.currentSession.id,
+        attachmentId,
+      );
     } catch (error) {
       if (!persisted && !pending.some((item) => item.id === attachmentId)) {
         pending.splice(Math.min(index, pending.length), 0, reference);
@@ -1208,11 +1458,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   ): Promise<void> {
     const reference = this.findSessionAttachment(attachmentId);
     if (!reference || reference.kind !== "image") {
-      await this.postAttachmentError(view, new Error("The requested image is not part of this session."));
+      await this.postAttachmentError(
+        view,
+        new Error("The requested image is not part of this session."),
+      );
       return;
     }
     try {
-      const bytes = await this.attachmentService.readImage(this.currentSession.id, reference);
+      const bytes = await this.attachmentService.readImage(
+        this.currentSession.id,
+        reference,
+      );
       await this.post(view, {
         type: "attachmentPreview",
         attachmentId,
@@ -1229,7 +1485,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   ): Promise<void> {
     try {
       const folder = await this.currentAttachmentWorkspace();
-      const candidates = await new WorkspaceService(folder).findAttachmentCandidates(query);
+      const candidates = await new WorkspaceService(
+        folder,
+      ).findAttachmentCandidates(query);
       await this.post(view, {
         type: "workspaceAttachmentSuggestions",
         query,
@@ -1251,11 +1509,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     const workspaceFolders = vscode.workspace.workspaceFolders ?? [];
     if (workspaceFolders.length === 0) {
-      throw new Error("Open a local workspace to search or attach workspace files.");
+      throw new Error(
+        "Open a local workspace to search or attach workspace files.",
+      );
     }
     if (
       this.agentWorkspace &&
-      workspaceFolders.some((folder) => folder.uri.toString() === this.agentWorkspace?.uri.toString())
+      workspaceFolders.some(
+        (folder) =>
+          folder.uri.toString() === this.agentWorkspace?.uri.toString(),
+      )
     ) {
       return this.agentWorkspace;
     }
@@ -1266,8 +1529,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return this.selectTrustedWorkspace();
   }
 
-  private findSessionAttachment(attachmentId: string): AttachmentReference | undefined {
-    return this.sessionAttachmentReferences().find((item) => item.id === attachmentId);
+  private findSessionAttachment(
+    attachmentId: string,
+  ): AttachmentReference | undefined {
+    return this.sessionAttachmentReferences().find(
+      (item) => item.id === attachmentId,
+    );
   }
 
   private sessionAttachmentReferences(): AttachmentReference[] {
@@ -1297,96 +1564,189 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     payload: ChatRequestPayload,
     attachmentIds: string[],
   ): Promise<void> {
-    if (!(await this.ensureWritableSession(view, requestId))) {return;}
+    if (!(await this.ensureWritableSession(view, requestId))) {
+      return;
+    }
     const active = this.beginRequest(view, requestId, "chat", 120000);
-    if (!active) {return;}
+    if (!active) {
+      return;
+    }
     try {
-    this.preferences = { ...this.preferences, mode: "chat", selectedModel: payload.model };
-    active.modelSizeBytes = this.models.find((model) => model.name === payload.model)?.size;
-    const attachments = this.pendingAttachmentsForSubmission(attachmentIds);
-    await this.validateModelForSubmission(payload.model, attachments, false);
-    const lastUser = [...payload.messages].reverse().find((message) => message.role === "user");
-    if (!lastUser) {throw new Error("The request must include a current user message.");}
-    const systemMessages = payload.messages.filter((message) => message.role === "system");
-    if (systemMessages.length === 0 && this.preferences.systemPrompt.trim()) {
-      systemMessages.push({ role: "system", content: this.preferences.systemPrompt });
-    }
-    const currentUserMessage: ConversationMessage = {
-      role: "user",
-      content: lastUser.content,
-      ...(attachments.length > 0 ? { attachments } : {}),
-    };
-    const history = this.preferences.historyEnabled
-      ? [...this.chatConversation, currentUserMessage]
-      : [currentUserMessage];
-    if (history.some((message) => (message.attachments?.length ?? 0) > 0)) {
-      systemMessages.push({ role: "system", content: ATTACHMENT_SYSTEM_PROMPT });
-    }
-    const selectedMessages = selectChatContext(
-      [...systemMessages, ...history.map((message) => this.forModelChatMessage(message))],
-      payload.options,
-    );
-    this.validateContextAttachmentSize(selectedMessages);
-    const outgoingPayload: ChatPayload = {
-      ...payload,
-      messages: await Promise.all(
-        selectedMessages.map((message) =>
-          this.resolveChatMessage(this.currentSession.id, message)),
-      ),
-    };
-    this.addLatestUserMessage(payload.messages, attachments);
-    this.consumePendingAttachments(attachmentIds);
-    await this.postSessions(view);
-    this.status = "generating";
-    active.phase = "processing-request";
-    const inspectedPayload = this.redactChatPayload(outgoingPayload);
-    active.inspector.request = { mode: "chat", payload: inspectedPayload };
-    active.inspector.events = active.inspector.events.slice(-300);
-    this.addEvent(active, "api-request", "POST /api/chat", { payload: inspectedPayload });
-    if (attachments.length > 0) {
-      this.addEvent(active, "context-attachments", "Resolved explicit attachments", {
-        attachments: attachments.map((item) => ({
-          id: item.id,
-          name: item.name,
-          kind: item.kind,
-          sizeBytes: item.sizeBytes,
-          estimatedContextCostTokens: item.estimatedContextCostTokens,
-        })),
+      this.preferences = {
+        ...this.preferences,
+        mode: "chat",
+        selectedModel: payload.model,
+      };
+      active.modelSizeBytes = this.models.find(
+        (model) => model.name === payload.model,
+      )?.size;
+      const attachments = this.pendingAttachmentsForSubmission(attachmentIds);
+      await this.validateModelForSubmission(payload.model, attachments, false);
+      const lastUser = [...payload.messages]
+        .reverse()
+        .find((message) => message.role === "user");
+      if (!lastUser) {
+        throw new Error("The request must include a current user message.");
+      }
+      const systemMessages = payload.messages.filter(
+        (message) => message.role === "system",
+      );
+      if (systemMessages.length === 0 && this.preferences.systemPrompt.trim()) {
+        systemMessages.push({
+          role: "system",
+          content: this.preferences.systemPrompt,
+        });
+      }
+      const currentUserMessage: ConversationMessage = {
+        role: "user",
+        content: lastUser.content,
+        ...(attachments.length > 0 ? { attachments } : {}),
+      };
+      let summaryMessage = this.preferences.historyEnabled
+        ? this.chatSummaryMessage()
+        : undefined;
+      let history = this.preferences.historyEnabled
+        ? [
+            ...this.chatConversation.slice(
+              this.currentSession.contextMemory?.chat?.summarizedMessageCount ??
+                0,
+            ),
+            currentUserMessage,
+          ]
+        : [currentUserMessage];
+      if (history.some((message) => (message.attachments?.length ?? 0) > 0)) {
+        systemMessages.push({
+          role: "system",
+          content: ATTACHMENT_SYSTEM_PROMPT,
+        });
+      }
+      const buildChatMessages = (): ConversationMessage[] => [
+        ...systemMessages,
+        ...(summaryMessage ? [summaryMessage] : []),
+        ...history.map((message) => this.forModelChatMessage(message)),
+      ];
+      await this.maybeAutoCompact(
+        view,
+        "chat",
+        payload.model,
+        payload.options,
+        buildChatMessages(),
+        active,
+      );
+      summaryMessage = this.preferences.historyEnabled
+        ? this.chatSummaryMessage()
+        : undefined;
+      history = this.preferences.historyEnabled
+        ? [
+            ...this.chatConversation.slice(
+              this.currentSession.contextMemory?.chat?.summarizedMessageCount ??
+                0,
+            ),
+            currentUserMessage,
+          ]
+        : [currentUserMessage];
+      const selectedMessages = selectChatContext(
+        buildChatMessages(),
+        payload.options,
+        this.preferences.reservedOutputTokens,
+      );
+      const selectedDialogueCount = selectedMessages.filter(
+        (message) =>
+          message.role !== "system" &&
+          !message.content.startsWith(contextSummaryMarker),
+      ).length;
+      active.inspector.contextAllocation = estimateChatContextAllocation(
+        selectedMessages,
+        payload.options,
+        Math.max(0, history.length - selectedDialogueCount),
+        this.preferences.reservedOutputTokens,
+      );
+      this.recordContextAllocation(active);
+      this.validateContextAttachmentSize(selectedMessages);
+      const outgoingPayload: ChatPayload = {
+        ...payload,
+        messages: await Promise.all(
+          selectedMessages.map((message) =>
+            this.resolveChatMessage(this.currentSession.id, message),
+          ),
+        ),
+      };
+      this.addLatestUserMessage(payload.messages, attachments);
+      this.consumePendingAttachments(attachmentIds);
+      await this.postSessions(view);
+      this.status = "generating";
+      active.phase = "processing-request";
+      const inspectedPayload = this.redactChatPayload(outgoingPayload);
+      active.inspector.request = { mode: "chat", payload: inspectedPayload };
+      active.inspector.events = active.inspector.events.slice(-300);
+      this.addEvent(active, "api-request", "POST /api/chat", {
+        payload: inspectedPayload,
       });
-    }
-    this.currentSession.executionStatus = "running";
-    await this.persistCurrentSession();
-    await this.postSessions(view);
-    this.startModelPolling();
-    await this.publishInspector(requestId, active);
-    await this.postState(view);
+      if (attachments.length > 0) {
+        this.addEvent(
+          active,
+          "context-attachments",
+          "Resolved explicit attachments",
+          {
+            attachments: attachments.map((item) => ({
+              id: item.id,
+              name: item.name,
+              kind: item.kind,
+              sizeBytes: item.sizeBytes,
+              estimatedContextCostTokens: item.estimatedContextCostTokens,
+            })),
+          },
+        );
+      }
+      this.currentSession.executionStatus = "running";
+      await this.persistCurrentSession();
+      await this.postSessions(view);
+      this.startModelPolling();
+      await this.publishInspector(requestId, active);
+      await this.postState(view);
       await this.ollamaService.chat(
         outgoingPayload,
         active.controller.signal,
         (content, thinking) => {
           active.streamedContent += content;
           active.streamedThinking += thinking;
-          if (thinking) {active.phase = "receiving-reasoning";}
-          else if (content) {active.phase = "generating-response";}
-          void this.postToCurrent({ type: "chatChunk", requestId, content, thinking });
+          if (thinking) {
+            active.phase = "receiving-reasoning";
+          } else if (content) {
+            active.phase = "generating-response";
+          }
+          void this.postToCurrent({
+            type: "chatChunk",
+            requestId,
+            content,
+            thinking,
+          });
           this.scheduleInspectorUpdate(requestId, active);
           this.scheduleSessionSave();
         },
         (rawChunk, stats) => {
-          this.addEvent(active, "stream", "Ollama stream chunk", { raw: rawChunk });
-          if (stats) {this.mergeStats(active, stats);}
+          this.addEvent(active, "stream", "Ollama stream chunk", {
+            raw: rawChunk,
+          });
+          if (stats) {
+            this.mergeStats(active, stats);
+          }
           this.scheduleInspectorUpdate(requestId, active);
           this.scheduleSessionSave();
         },
       );
       if (!active.controller.signal.aborted) {
-        this.chatConversation.push(this.withMessageMetadata({
-          role: "assistant",
-          content: active.streamedContent,
-          ...(active.streamedThinking ? { thinking: active.streamedThinking } : {}),
-          model: payload.model,
-          executionStatus: "completed",
-        }));
+        this.chatConversation.push(
+          this.withMessageMetadata({
+            role: "assistant",
+            content: active.streamedContent,
+            ...(active.streamedThinking
+              ? { thinking: active.streamedThinking }
+              : {}),
+            model: payload.model,
+            executionStatus: "completed",
+          }),
+        );
         this.completeExecution(requestId, active, "completed");
         await this.postToCurrent({ type: "chatDone", requestId });
         await this.persistCompletedSession(view);
@@ -1400,7 +1760,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.status = this.models.length > 0 ? "ready" : "disconnected";
       await this.postToCurrent({ type: "status", status: this.status });
       await this.flushSessionSave().catch((error: unknown) =>
-        this.postSessionError(view, `Session save failed: ${this.errorMessage(error)}`),
+        this.postSessionError(
+          view,
+          `Session save failed: ${this.errorMessage(error)}`,
+        ),
       );
       await this.postStateToCurrent();
     }
@@ -1412,168 +1775,297 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     payload: AgentPayload,
     attachmentIds: string[],
   ): Promise<void> {
-    if (!(await this.ensureWritableSession(view, requestId))) {return;}
-    const active = this.beginRequest(view, requestId, "agent", 600000);
-    if (!active) {return;}
-    try {
-    this.preferences = { ...this.preferences, mode: "agent", selectedModel: payload.model };
-    active.modelSizeBytes = this.models.find((model) => model.name === payload.model)?.size;
-    const attachments = this.pendingAttachmentsForSubmission(attachmentIds);
-    await this.validateModelForSubmission(payload.model, attachments, true);
-    const folder = await this.selectTrustedWorkspace();
-    if (active.controller.signal.aborted) {
-      await this.terminateExecution(requestId, active);
+    if (!(await this.ensureWritableSession(view, requestId))) {
       return;
     }
-    const registry = new ToolRegistry(new WorkspaceService(folder));
-    const service = new AgentService(this.ollamaService, registry);
-    const workspaceChanged =
-      this.currentSession.workspaceUri !== undefined &&
-      this.currentSession.workspaceUri !== folder.uri.toString();
-    const previousConversation = [...this.agentConversation];
-    active.conversationPrefix = previousConversation;
-    const lastUser = [...payload.messages].reverse().find((message) => message.role === "user");
-    if (!lastUser) {throw new Error("The Agent request must include a current user message.");}
-    const systemMessages = payload.messages.filter((message) => message.role === "system");
-    if (systemMessages.length === 0 && this.preferences.systemPrompt.trim()) {
-      systemMessages.push({ role: "system", content: this.preferences.systemPrompt });
+    const active = this.beginRequest(view, requestId, "agent", 600000);
+    if (!active) {
+      return;
     }
-    const candidateConversation: AgentMessage[] = [
-      ...previousConversation,
-      {
+    try {
+      this.preferences = {
+        ...this.preferences,
+        mode: "agent",
+        selectedModel: payload.model,
+      };
+      active.modelSizeBytes = this.models.find(
+        (model) => model.name === payload.model,
+      )?.size;
+      const attachments = this.pendingAttachmentsForSubmission(attachmentIds);
+      await this.validateModelForSubmission(payload.model, attachments, true);
+      const folder = await this.selectTrustedWorkspace();
+      if (active.controller.signal.aborted) {
+        await this.terminateExecution(requestId, active);
+        return;
+      }
+      const registry = new ToolRegistry(
+        new WorkspaceService(
+          folder,
+          this.storageInfo.available ? this.storageInfo.path : undefined,
+        ),
+      );
+      const service = new AgentService(this.ollamaService, registry);
+      const workspaceChanged =
+        this.currentSession.workspaceUri !== undefined &&
+        this.currentSession.workspaceUri !== folder.uri.toString();
+      const workspaceUri = folder.uri.toString();
+      const previousConversation = this.agentConversation.map((message) => ({
+        ...message,
+        ...(message.workspaceUri
+          ? {}
+          : this.currentSession.workspaceUri
+            ? { workspaceUri: this.currentSession.workspaceUri }
+            : { workspaceUri }),
+      }));
+      this.agentConversation = previousConversation;
+      active.conversationPrefix = previousConversation;
+      const lastUser = [...payload.messages]
+        .reverse()
+        .find((message) => message.role === "user");
+      if (!lastUser) {
+        throw new Error(
+          "The Agent request must include a current user message.",
+        );
+      }
+      const systemMessages = payload.messages.filter(
+        (message) => message.role === "system",
+      );
+      if (systemMessages.length === 0 && this.preferences.systemPrompt.trim()) {
+        systemMessages.push({
+          role: "system",
+          content: this.preferences.systemPrompt,
+        });
+      }
+      const currentUserMessage: AgentMessage = {
         role: "user",
         content: lastUser.content,
+        workspaceUri,
         ...(attachments.length > 0 ? { attachments } : {}),
-      },
-    ];
-    const hostPayload: AgentPayload = {
-      ...payload,
-      messages: [
-        ...systemMessages,
-        ...candidateConversation.map((message) => this.forModelAgentMessage(message)),
-      ],
-    };
-    this.validateContextAttachmentSize(
-      service.validateContext(hostPayload, workspaceChanged),
-    );
-    this.addLatestUserMessage(payload.messages, attachments);
-    this.consumePendingAttachments(attachmentIds);
-    this.currentSession.workspaceUri = folder.uri.toString();
-    this.status = "generating";
-    this.currentSession.executionStatus = "running";
-    await this.persistCurrentSession();
-    await this.postSessions(view);
-    this.startModelPolling();
-    await this.postState(view);
-    const approval: ApprovalHandler = (details) =>
-      this.requestApproval(requestId, active.controller.signal, details);
-      const result = await service.run(hostPayload, active.controller.signal, {
-        onChunk: (content, thinking) => {
-          active.streamedContent += content;
-          active.streamedThinking += thinking;
-          if (thinking) {active.phase = "receiving-reasoning";}
-          else if (content) {active.phase = "generating-response";}
-          void this.postToCurrent({
-            type: "chatChunk",
-            requestId,
-            content,
-            thinking,
-          });
-          this.scheduleInspectorUpdate(requestId, active);
-          this.scheduleSessionSave();
-        },
-        onStatus: (status) => {
-          active.phase = "requesting-tool";
-          this.addEvent(active, "tool-request", `${status.toolName} requested`, status, status.iteration);
-          this.scheduleSessionSave();
-          void this.postToCurrent({
-            type: "agentStatus",
-            status: { ...status, requestId },
-          });
-          this.scheduleInspectorUpdate(requestId, active);
-        },
-        onToolCall: (call, iteration) => {
-          active.currentIteration = iteration;
-          active.phase = "requesting-tool";
-          this.addEvent(active, "tool-call", `${call.function.name} arguments`, call, iteration);
-          this.scheduleSessionSave();
-          this.scheduleInspectorUpdate(requestId, active);
-        },
-        onToolExecution: () => {
-          active.executedTools += 1;
-          active.phase = "executing-tool";
-          this.addEvent(
-            active,
-            "tool-execution",
-            "Executing requested tool",
-            undefined,
-            active.currentIteration,
-          );
-          this.scheduleSessionSave();
-          this.scheduleInspectorUpdate(requestId, active);
-        },
-        onObservation: (rawChunk, stats) => {
-          this.addEvent(
-            active,
-            "stream",
-            "Ollama stream chunk",
-            { raw: rawChunk },
-            active.iterations,
-          );
-          if (stats) {this.mergeStats(active, stats);}
-          this.scheduleInspectorUpdate(requestId, active);
-          this.scheduleSessionSave();
-        },
-        onApproval: approval,
-        onToolResult: (toolResult) => {
-          this.addEvent(
-            active,
-            "tool-result",
-            `${toolResult.toolName}: ${toolResult.result}`,
-            toolResult,
-            active.currentIteration,
-          );
-          void this.postToCurrent({
-            type: "toolResult",
-            requestId,
-            ...toolResult,
-          });
-          this.scheduleInspectorUpdate(requestId, active);
-        },
-        onRequest: (request) => {
-          active.iterations += 1;
-          active.phase = "processing-request";
-          const inspectedRequest = this.redactAgentPayload(request);
-          active.inspector.request = { mode: "agent", payload: inspectedRequest };
-          this.addEvent(active, "api-request", "POST /api/chat", { payload: inspectedRequest }, active.iterations);
-          this.scheduleInspectorUpdate(requestId, active);
-          this.scheduleSessionSave();
-          void this.publishInspector(requestId, active);
-        },
-        onHistory: (messages) => {
-          const currentMessages = messages.filter((message) => message.role !== "system");
-          this.agentConversation = this.preferences.historyEnabled
-            ? this.enrichAgentMessages(currentMessages)
-            : this.enrichAgentMessages([...active.conversationPrefix, ...currentMessages]);
-          this.scheduleSessionSave();
-          void this.postToCurrent({
-            type: "agentHistory",
-            requestId,
-            messages: this.agentConversation,
-          });
-        },
-      }, {
-        excludePriorToolHistory: workspaceChanged,
-        resolveMessage: (message) =>
-          this.resolveAgentMessage(this.currentSession.id, message),
+      };
+      let summary = this.agentSummaryFor(workspaceUri);
+      let contextPrefix = summary ? [this.agentSummaryMessage(summary)] : [];
+      let candidateConversation = [
+        ...this.agentConversationForWorkspace(
+          workspaceUri,
+          summary?.summarizedMessageCount ?? 0,
+        ),
+        currentUserMessage,
+      ];
+      const buildAgentPayload = (): AgentPayload => ({
+        ...payload,
+        messages: [
+          ...systemMessages,
+          ...candidateConversation.map((message) =>
+            this.forModelAgentMessage(message),
+          ),
+        ],
       });
+      let hostPayload = buildAgentPayload();
+      await this.maybeAutoCompact(
+        view,
+        "agent",
+        payload.model,
+        payload.options,
+        hostPayload.messages,
+        active,
+        workspaceUri,
+        service,
+        workspaceChanged,
+        contextPrefix,
+      );
+      summary = this.agentSummaryFor(workspaceUri);
+      contextPrefix = summary ? [this.agentSummaryMessage(summary)] : [];
+      candidateConversation = [
+        ...this.agentConversationForWorkspace(
+          workspaceUri,
+          summary?.summarizedMessageCount ?? 0,
+        ),
+        currentUserMessage,
+      ];
+      hostPayload = buildAgentPayload();
+      this.validateContextAttachmentSize(
+        service.validateContext(
+          hostPayload,
+          workspaceChanged,
+          contextPrefix,
+          this.preferences.reservedOutputTokens,
+        ),
+      );
+      this.addLatestUserMessage(payload.messages, attachments);
+      this.consumePendingAttachments(attachmentIds);
+      this.currentSession.workspaceUri = folder.uri.toString();
+      this.status = "generating";
+      this.currentSession.executionStatus = "running";
+      await this.persistCurrentSession();
+      await this.postSessions(view);
+      this.startModelPolling();
+      await this.postState(view);
+      const approval: ApprovalHandler = (details) =>
+        this.requestApproval(requestId, active.controller.signal, details);
+      const result = await service.run(
+        hostPayload,
+        active.controller.signal,
+        {
+          onChunk: (content, thinking) => {
+            active.streamedContent += content;
+            active.streamedThinking += thinking;
+            if (thinking) {
+              active.phase = "receiving-reasoning";
+            } else if (content) {
+              active.phase = "generating-response";
+            }
+            void this.postToCurrent({
+              type: "chatChunk",
+              requestId,
+              content,
+              thinking,
+            });
+            this.scheduleInspectorUpdate(requestId, active);
+            this.scheduleSessionSave();
+          },
+          onStatus: (status) => {
+            active.phase = "requesting-tool";
+            this.addEvent(
+              active,
+              "tool-request",
+              `${status.toolName} requested`,
+              status,
+              status.iteration,
+            );
+            this.scheduleSessionSave();
+            void this.postToCurrent({
+              type: "agentStatus",
+              status: { ...status, requestId },
+            });
+            this.scheduleInspectorUpdate(requestId, active);
+          },
+          onToolCall: (call, iteration) => {
+            active.currentIteration = iteration;
+            active.phase = "requesting-tool";
+            this.addEvent(
+              active,
+              "tool-call",
+              `${call.function.name} arguments`,
+              call,
+              iteration,
+            );
+            this.scheduleSessionSave();
+            this.scheduleInspectorUpdate(requestId, active);
+          },
+          onToolExecution: () => {
+            active.executedTools += 1;
+            active.phase = "executing-tool";
+            this.addEvent(
+              active,
+              "tool-execution",
+              "Executing requested tool",
+              undefined,
+              active.currentIteration,
+            );
+            this.scheduleSessionSave();
+            this.scheduleInspectorUpdate(requestId, active);
+          },
+          onObservation: (rawChunk, stats) => {
+            this.addEvent(
+              active,
+              "stream",
+              "Ollama stream chunk",
+              { raw: rawChunk },
+              active.iterations,
+            );
+            if (stats) {
+              this.mergeStats(active, stats);
+            }
+            this.scheduleInspectorUpdate(requestId, active);
+            this.scheduleSessionSave();
+          },
+          onApproval: approval,
+          onToolResult: (toolResult) => {
+            this.addEvent(
+              active,
+              "tool-result",
+              `${toolResult.toolName}: ${toolResult.result}`,
+              toolResult,
+              active.currentIteration,
+            );
+            void this.postToCurrent({
+              type: "toolResult",
+              requestId,
+              ...toolResult,
+            });
+            this.scheduleInspectorUpdate(requestId, active);
+          },
+          onRequest: (request) => {
+            active.iterations += 1;
+            active.phase = "processing-request";
+            const usedHistoryMessages = request.messages.filter(
+              (message) =>
+                message.role !== "system" &&
+                !(
+                  message.role === "user" && message.name === "context_summary"
+                ),
+            ).length;
+            active.inspector.contextAllocation = estimateAgentContextAllocation(
+              request.messages,
+              payload.options,
+              request.tools,
+              "",
+              Math.max(0, candidateConversation.length - usedHistoryMessages),
+              this.preferences.reservedOutputTokens,
+            );
+            this.recordContextAllocation(active);
+            const inspectedRequest = this.redactAgentPayload(request);
+            active.inspector.request = {
+              mode: "agent",
+              payload: inspectedRequest,
+            };
+            this.addEvent(
+              active,
+              "api-request",
+              "POST /api/chat",
+              { payload: inspectedRequest },
+              active.iterations,
+            );
+            this.scheduleInspectorUpdate(requestId, active);
+            this.scheduleSessionSave();
+            void this.publishInspector(requestId, active);
+          },
+          onHistory: (messages) => {
+            const currentMessages = messages.filter(
+              (message) => message.role !== "system",
+            );
+            this.agentConversation = this.preferences.historyEnabled
+              ? this.enrichAgentMessages(currentMessages, workspaceUri)
+              : this.enrichAgentMessages(
+                  [...active.conversationPrefix, ...currentMessages],
+                  workspaceUri,
+                );
+            this.scheduleSessionSave();
+            void this.postToCurrent({
+              type: "agentHistory",
+              requestId,
+              messages: this.agentConversation,
+            });
+          },
+        },
+        {
+          excludePriorToolHistory: workspaceChanged,
+          contextPrefix,
+          reservedOutputTokens: this.preferences.reservedOutputTokens,
+          resolveMessage: (message) =>
+            this.resolveAgentMessage(this.currentSession.id, message),
+        },
+      );
       if (!active.controller.signal.aborted) {
         const finalMessages = result.messages.filter(
           (message) => message.role !== "system",
         );
         this.agentConversation = this.preferences.historyEnabled
-          ? this.enrichAgentMessages(finalMessages)
-          : this.enrichAgentMessages([...active.conversationPrefix, ...finalMessages]);
+          ? this.enrichAgentMessages(finalMessages, workspaceUri)
+          : this.enrichAgentMessages(
+              [...active.conversationPrefix, ...finalMessages],
+              workspaceUri,
+            );
         this.completeExecution(requestId, active, "completed");
         await this.postToCurrent({
           type: "agentDone",
@@ -1591,7 +2083,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.status = this.models.length > 0 ? "ready" : "disconnected";
       await this.postToCurrent({ type: "status", status: this.status });
       await this.flushSessionSave().catch((error: unknown) =>
-        this.postSessionError(view, `Session save failed: ${this.errorMessage(error)}`),
+        this.postSessionError(
+          view,
+          `Session save failed: ${this.errorMessage(error)}`,
+        ),
       );
       await this.postStateToCurrent();
     }
@@ -1606,7 +2101,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const existing = this.agentWorkspace;
     if (
       existing &&
-      vscode.workspace.workspaceFolders?.some((folder) => folder.uri.toString() === existing.uri.toString())
+      vscode.workspace.workspaceFolders?.some(
+        (folder) => folder.uri.toString() === existing.uri.toString(),
+      )
     ) {
       return existing;
     }
@@ -1623,7 +2120,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             placeHolder: "Choose the workspace folder Agent mode may access",
           });
     if (!folder) {
-      throw new Error("Choose a workspace folder in the picker to use Agent mode.");
+      throw new Error(
+        "Choose a workspace folder in the picker to use Agent mode.",
+      );
     }
     if (folder.uri.scheme !== "file") {
       throw new Error("Agent mode only supports local file-system workspaces.");
@@ -1636,7 +2135,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         "Continue in workspace",
       );
       if (decision !== "Continue in workspace") {
-        throw new Error("Agent request cancelled; confirm the workspace change before continuing.");
+        throw new Error(
+          "Agent request cancelled; confirm the workspace change before continuing.",
+        );
       }
     }
     this.agentWorkspace = folder;
@@ -1686,7 +2187,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.acceptedRequestIds.add(requestId);
     if (this.acceptedRequestIds.size > 500) {
       const oldest = this.acceptedRequestIds.values().next().value;
-      if (oldest) {this.acceptedRequestIds.delete(oldest);}
+      if (oldest) {
+        this.acceptedRequestIds.delete(oldest);
+      }
     }
     this.activeRequests.set(requestId, active);
     this.latestExecution = active;
@@ -1698,7 +2201,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const active = this.activeRequests.get(requestId);
     if (active) {
       clearTimeout(active.timeout);
-      if (active.inspectorPostTimer) {clearTimeout(active.inspectorPostTimer);}
+      if (active.inspectorPostTimer) {
+        clearTimeout(active.inspectorPostTimer);
+      }
     }
     this.activeRequests.delete(requestId);
     for (const [approvalId, approval] of this.pendingApprovals) {
@@ -1716,13 +2221,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.pollController = undefined;
       this.modelRefreshController?.abort();
       this.modelRefreshController = undefined;
-      for (const resolve of this.requestsDrainedWaiters) {resolve();}
+      for (const resolve of this.requestsDrainedWaiters) {
+        resolve();
+      }
       this.requestsDrainedWaiters.clear();
     }
   }
 
   private waitForActiveRequests(): Promise<void> {
-    if (this.activeRequests.size === 0) {return Promise.resolve();}
+    if (this.activeRequests.size === 0) {
+      return Promise.resolve();
+    }
     return new Promise((resolve) => this.requestsDrainedWaiters.add(resolve));
   }
 
@@ -1739,15 +2248,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     signal: AbortSignal,
     details: ToolApprovalRequest,
   ): Promise<boolean> {
-    if (signal.aborted) {return Promise.resolve(false);}
+    if (signal.aborted) {
+      return Promise.resolve(false);
+    }
     const active = this.activeRequests.get(requestId);
-    if (!active) {return Promise.resolve(false);}
+    if (!active) {
+      return Promise.resolve(false);
+    }
     const approval: PendingToolApproval = {
       ...details,
       requestId,
     };
     active.phase = "awaiting-approval";
-    this.addEvent(active, "approval-request", `${details.operation} approval requested`, approval, details.iteration);
+    this.addEvent(
+      active,
+      "approval-request",
+      `${details.operation} approval requested`,
+      approval,
+      details.iteration,
+    );
     this.scheduleInspectorUpdate(requestId, active);
     this.scheduleSessionSave();
     return new Promise<boolean>((resolve) => {
@@ -1773,14 +2292,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     view: vscode.WebviewView,
   ): void {
     const pending = this.pendingApprovals.get(approvalId);
-    if (!pending || this.currentView !== view) {return;}
+    if (!pending || this.currentView !== view) {
+      return;
+    }
     const active = this.activeRequests.get(pending.requestId);
     if (active) {
       active.phase = "executing-tool";
       this.addEvent(
         active,
         "approval-decision",
-        approved ? "User approved the requested change" : "User rejected the requested change",
+        approved
+          ? "User approved the requested change"
+          : "User rejected the requested change",
         { approvalId, approved },
       );
       this.scheduleInspectorUpdate(pending.requestId, active);
@@ -1794,9 +2317,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     approvalId: string,
     pending = this.pendingApprovals.get(approvalId),
   ): void {
-    if (!pending) {return;}
+    if (!pending) {
+      return;
+    }
     const active = this.activeRequests.get(pending.requestId);
-    active?.controller.signal.removeEventListener("abort", pending.abortHandler);
+    active?.controller.signal.removeEventListener(
+      "abort",
+      pending.abortHandler,
+    );
     this.pendingApprovals.delete(approvalId);
   }
 
@@ -1868,27 +2396,37 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     messages: ConversationMessage[] | AgentMessage[],
     attachments: AttachmentReference[] = [],
   ): void {
-    const lastUser = [...messages].reverse().find((message) => message.role === "user");
-    if (!lastUser) {return;}
+    const lastUser = [...messages]
+      .reverse()
+      .find((message) => message.role === "user");
+    if (!lastUser) {
+      return;
+    }
     if (this.preferences.mode === "agent") {
-      this.agentConversation.push(this.withMessageMetadata({
-        role: "user",
-        content: lastUser.content,
-        ...(attachments.length > 0 ? { attachments } : {}),
-        executionStatus: "processing-request",
-      }));
+      this.agentConversation.push(
+        this.withMessageMetadata({
+          role: "user",
+          content: lastUser.content,
+          ...(attachments.length > 0 ? { attachments } : {}),
+          executionStatus: "processing-request",
+        }),
+      );
     } else {
-      this.chatConversation.push(this.withMessageMetadata({
-        role: "user",
-        content: lastUser.content,
-        ...(attachments.length > 0 ? { attachments } : {}),
-        executionStatus: "processing-request",
-      }));
+      this.chatConversation.push(
+        this.withMessageMetadata({
+          role: "user",
+          content: lastUser.content,
+          ...(attachments.length > 0 ? { attachments } : {}),
+          executionStatus: "processing-request",
+        }),
+      );
     }
     this.touchCurrentSession(lastUser.content);
   }
 
-  private createSession(preferences: ChatPreferences = this.defaultPreferences): ChatSession {
+  private createSession(
+    preferences: ChatPreferences = this.defaultPreferences,
+  ): ChatSession {
     const now = Date.now();
     return {
       schemaVersion: 1,
@@ -1926,7 +2464,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private touchCurrentSession(userText?: string): void {
     const session = this.currentSession;
     const title = userText?.trim().replace(/\s+/g, " ").slice(0, 64);
-    if (!session.titleIsCustom && session.title === "New conversation" && title) {
+    if (
+      !session.titleIsCustom &&
+      session.title === "New conversation" &&
+      title
+    ) {
       session.title = title;
     }
     session.updatedAt = Date.now();
@@ -1937,13 +2479,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       .sort((left, right) => right.updatedAt - left.updatedAt)
       .map((summary) => ({
         ...summary,
-        ...(summary.id === this.currentSession.id && this.currentSession.readOnly
+        ...(summary.id === this.currentSession.id &&
+        this.currentSession.readOnly
           ? { readOnly: true }
           : {}),
       }));
   }
 
-  private async postSessions(view: vscode.WebviewView, query = ""): Promise<void> {
+  private async postSessions(
+    view: vscode.WebviewView,
+    query = "",
+  ): Promise<void> {
     const normalizedQuery = query.trim().toLocaleLowerCase();
     await this.post(view, {
       type: "sessionsUpdated",
@@ -1957,7 +2503,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   private async refreshSessionSummaries(): Promise<void> {
     if (this.currentSession.readOnly && this.activeRequests.size === 0) {
-      const lease = await this.sessionStore.acquireSessionLock(this.currentSession.id);
+      const lease = await this.sessionStore.acquireSessionLock(
+        this.currentSession.id,
+      );
       if (lease) {
         let stored: PersistedSession | undefined;
         try {
@@ -1990,13 +2538,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         summary.id === this.currentSession.id
           ? this.currentSession.readOnly
           : await this.sessionStore.isSessionLocked(summary.id);
-      this.sessions.set(summary.id, { ...summary, ...(readOnly ? { readOnly: true } : {}) });
+      this.sessions.set(summary.id, {
+        ...summary,
+        ...(readOnly ? { readOnly: true } : {}),
+      });
     }
   }
 
   private replaceSessionSummaries(summaries: ChatSessionSummary[]): void {
     this.sessions.clear();
-    for (const summary of summaries) {this.sessions.set(summary.id, { ...summary });}
+    for (const summary of summaries) {
+      this.sessions.set(summary.id, { ...summary });
+    }
   }
 
   private async ensureWritableSession(
@@ -2004,7 +2557,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     requestId?: string,
   ): Promise<boolean> {
     if (this.currentSession.readOnly) {
-      const message = "This session is open read-only in another VS Code window.";
+      const message =
+        "This session is open read-only in another VS Code window.";
       if (requestId) {
         await this.post(view, { type: "chatError", requestId, message });
       } else {
@@ -2013,10 +2567,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return false;
     }
     if (!this.currentSessionLease) {
-      this.currentSessionLease = await this.sessionStore.acquireSessionLock(this.currentSession.id);
+      this.currentSessionLease = await this.sessionStore.acquireSessionLock(
+        this.currentSession.id,
+      );
       if (!this.currentSessionLease) {
         this.currentSession.readOnly = true;
-        const message = "Another VS Code window is editing this session. It is now read-only.";
+        const message =
+          "Another VS Code window is editing this session. It is now read-only.";
         if (requestId) {
           await this.post(view, { type: "chatError", requestId, message });
         } else {
@@ -2029,7 +2586,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return true;
   }
 
-  private async switchSession(sessionId: string, view: vscode.WebviewView): Promise<void> {
+  private async switchSession(
+    sessionId: string,
+    view: vscode.WebviewView,
+  ): Promise<void> {
     if (sessionId === this.currentSession.id) {
       await this.postState(view);
       return;
@@ -2050,7 +2610,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     if (!loaded) {
-      await this.postSessionError(view, "That conversation could not be found.");
+      await this.postSessionError(
+        view,
+        "That conversation could not be found.",
+      );
       await this.refreshSessionSummaries();
       await this.postSessions(view);
       return;
@@ -2067,7 +2630,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     if (!loaded) {
       await this.sessionStore.releaseSessionLock(nextLease);
-      await this.postSessionError(view, "That conversation was deleted before it could be opened.");
+      await this.postSessionError(
+        view,
+        "That conversation was deleted before it could be opened.",
+      );
       await this.refreshSessionSummaries();
       await this.postSessions(view);
       return;
@@ -2087,7 +2653,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     await this.sessionStore.setLastSession(sessionId);
     await this.sessionStore.releaseSessionLock(previousLease);
     await this.refreshSessionSummaries();
-    await this.post(view, { type: "sessionLoaded", state: this.getStateSnapshot() });
+    await this.post(view, {
+      type: "sessionLoaded",
+      state: this.getStateSnapshot(),
+    });
     if (this.preferences.selectedModel) {
       void this.loadModelCapabilities(view, this.preferences.selectedModel);
     }
@@ -2104,11 +2673,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     const title = titleValue.trim();
     if (!title || title.length > 80) {
-      await this.postSessionError(view, "Session titles must contain 1 to 80 characters.");
+      await this.postSessionError(
+        view,
+        "Session titles must contain 1 to 80 characters.",
+      );
       return;
     }
     if (sessionId === this.currentSession.id) {
-      if (!(await this.ensureWritableSession(view))) {return;}
+      if (!(await this.ensureWritableSession(view))) {
+        return;
+      }
       this.currentSession.title = title;
       this.currentSession.titleIsCustom = true;
       this.currentSession.updatedAt = Date.now();
@@ -2116,20 +2690,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     } else {
       const lease = await this.sessionStore.acquireSessionLock(sessionId);
       if (!lease) {
-        await this.postSessionError(view, "This conversation is being edited in another VS Code window.");
+        await this.postSessionError(
+          view,
+          "This conversation is being edited in another VS Code window.",
+        );
         await this.refreshSessionSummaries();
         await this.postSessions(view);
         return;
       }
       try {
         const stored = await this.sessionStore.loadSession(sessionId);
-        if (!stored) {throw new Error("That conversation no longer exists.");}
-        const revision = await this.sessionStore.saveSession({
-          ...stored,
-          title,
-          titleIsCustom: true,
-          updatedAt: Date.now(),
-        }, lease);
+        if (!stored) {
+          throw new Error("That conversation no longer exists.");
+        }
+        const revision = await this.sessionStore.saveSession(
+          {
+            ...stored,
+            title,
+            titleIsCustom: true,
+            updatedAt: Date.now(),
+          },
+          lease,
+        );
         void revision;
       } catch (error) {
         await this.postSessionError(view, this.errorMessage(error));
@@ -2141,29 +2723,42 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     await this.postSessions(view);
   }
 
-  private async deleteSession(sessionId: string, view: vscode.WebviewView): Promise<void> {
+  private async deleteSession(
+    sessionId: string,
+    view: vscode.WebviewView,
+  ): Promise<void> {
     const summary = this.sessions.get(sessionId);
     if (!summary) {
       await this.postSessionError(view, "That conversation no longer exists.");
       return;
     }
     if (sessionId === this.currentSession.id && this.activeRequests.size > 0) {
-      await this.postSessionError(view, "Stop or finish the active request before deleting this conversation.");
+      await this.postSessionError(
+        view,
+        "Stop or finish the active request before deleting this conversation.",
+      );
       return;
     }
-    if (sessionId === this.currentSession.id) {await this.flushSessionSave();}
+    if (sessionId === this.currentSession.id) {
+      await this.flushSessionSave();
+    }
     const decision = await vscode.window.showWarningMessage(
       `Delete "${summary.title}"? This removes the session from Local AI Chat View storage.`,
       { modal: true },
       "Delete session",
     );
-    if (decision !== "Delete session") {return;}
+    if (decision !== "Delete session") {
+      return;
+    }
     const lease =
       sessionId === this.currentSession.id
         ? this.currentSessionLease
         : await this.sessionStore.acquireSessionLock(sessionId);
     if (!lease) {
-      await this.postSessionError(view, "This conversation is being edited in another VS Code window.");
+      await this.postSessionError(
+        view,
+        "This conversation is being edited in another VS Code window.",
+      );
       await this.refreshSessionSummaries();
       await this.postSessions(view);
       return;
@@ -2173,7 +2768,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       await this.sessionStore.deleteSession(sessionId, lease);
     } catch (error) {
       await this.postSessionError(view, this.errorMessage(error));
-      if (!deletingCurrent) {await this.sessionStore.releaseSessionLock(lease);}
+      if (!deletingCurrent) {
+        await this.sessionStore.releaseSessionLock(lease);
+      }
       return;
     }
     if (deletingCurrent) {
@@ -2194,39 +2791,60 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     await this.postState(view);
   }
 
-  private async postSessionError(view: vscode.WebviewView, message: string): Promise<void> {
+  private async postSessionError(
+    view: vscode.WebviewView,
+    message: string,
+  ): Promise<void> {
     await this.post(view, { type: "sessionError", message });
   }
 
   private async persistCurrentSession(): Promise<void> {
-    if (!this.hasCurrentConversation() || this.currentSession.readOnly) {return;}
+    if (!this.hasCurrentConversation() || this.currentSession.readOnly) {
+      return;
+    }
     if (!this.currentSessionLease) {
-      this.currentSessionLease = await this.sessionStore.acquireSessionLock(this.currentSession.id);
+      this.currentSessionLease = await this.sessionStore.acquireSessionLock(
+        this.currentSession.id,
+      );
       if (!this.currentSessionLease) {
         this.currentSession.readOnly = true;
-        throw new Error("Another VS Code window is editing this session; saving was stopped.");
+        throw new Error(
+          "Another VS Code window is editing this session; saving was stopped.",
+        );
       }
     }
     const session = this.currentSession;
     const isNewSession = session.revision === 0;
     let revision: number;
     try {
-      revision = await this.sessionStore.saveSession({
-        schemaVersion: 1,
-        revision: session.revision,
-        id: session.id,
-        title: session.title,
-        createdAt: session.createdAt,
-        updatedAt: session.updatedAt,
-        titleIsCustom: session.titleIsCustom,
-        preferences: { ...session.preferences },
-        chatConversation: session.chatConversation,
-        agentConversation: session.agentConversation,
-        executionStatus: session.executionStatus,
-        ...(session.partialExecution ? { partialExecution: session.partialExecution } : {}),
-        ...(session.lastInspector ? { lastInspector: session.lastInspector } : {}),
-        ...(session.workspaceUri ? { workspaceUri: session.workspaceUri } : {}),
-      }, this.currentSessionLease);
+      revision = await this.sessionStore.saveSession(
+        {
+          schemaVersion: 1,
+          revision: session.revision,
+          id: session.id,
+          title: session.title,
+          createdAt: session.createdAt,
+          updatedAt: session.updatedAt,
+          titleIsCustom: session.titleIsCustom,
+          preferences: { ...session.preferences },
+          chatConversation: session.chatConversation,
+          agentConversation: session.agentConversation,
+          executionStatus: session.executionStatus,
+          ...(session.partialExecution
+            ? { partialExecution: session.partialExecution }
+            : {}),
+          ...(session.contextMemory
+            ? { contextMemory: session.contextMemory }
+            : {}),
+          ...(session.lastInspector
+            ? { lastInspector: session.lastInspector }
+            : {}),
+          ...(session.workspaceUri
+            ? { workspaceUri: session.workspaceUri }
+            : {}),
+        },
+        this.currentSessionLease,
+      );
     } catch (error) {
       if (
         error instanceof Error &&
@@ -2244,20 +2862,29 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
     });
-    if (isNewSession) {await this.sessionStore.setLastSession(session.id);}
+    if (isNewSession) {
+      await this.sessionStore.setLastSession(session.id);
+    }
   }
 
-  private async persistCompletedSession(view: vscode.WebviewView): Promise<void> {
+  private async persistCompletedSession(
+    view: vscode.WebviewView,
+  ): Promise<void> {
     try {
       await this.persistCurrentSession();
     } catch (error) {
       console.error("Unable to persist the completed session.", error);
-      await this.postSessionError(view, `Response completed but session save failed: ${this.errorMessage(error)}`);
+      await this.postSessionError(
+        view,
+        `Response completed but session save failed: ${this.errorMessage(error)}`,
+      );
     }
   }
 
   private scheduleSessionSave(): void {
-    if (this.currentSession.readOnly) {return;}
+    if (this.currentSession.readOnly) {
+      return;
+    }
     const active = this.currentSession.latestExecution;
     if (active && this.activeRequests.has(active.requestId)) {
       this.currentSession.executionStatus =
@@ -2269,7 +2896,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       };
       this.currentSession.lastInspector = this.persistentInspector(active);
     }
-    if (this.sessionSaveTimer) {clearTimeout(this.sessionSaveTimer);}
+    if (this.sessionSaveTimer) {
+      clearTimeout(this.sessionSaveTimer);
+    }
     this.sessionSaveTimer = setTimeout(() => {
       this.sessionSaveTimer = undefined;
       this.sessionSavePromise = this.sessionSavePromise
@@ -2278,7 +2907,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         .catch((error: unknown) => {
           console.error("Unable to persist the current session.", error);
           const activeRequest = this.currentSession.latestExecution;
-          if (activeRequest && this.activeRequests.has(activeRequest.requestId)) {
+          if (
+            activeRequest &&
+            this.activeRequests.has(activeRequest.requestId)
+          ) {
             activeRequest.controller.abort();
           }
           void this.postToCurrent({
@@ -2299,7 +2931,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     await this.persistCurrentSession();
   }
 
-  private hydrateSession(stored: PersistedSession, readOnly: boolean): ChatSession {
+  private hydrateSession(
+    stored: PersistedSession,
+    readOnly: boolean,
+  ): ChatSession {
     return {
       ...stored,
       pendingAttachments: stored.pendingAttachments ?? [],
@@ -2317,8 +2952,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         ...(partial.thinking ? { thinking: partial.thinking } : {}),
         executionStatus: "interrupted",
       });
-      if (partial.mode === "agent") {session.agentConversation.push(message);}
-      else {session.chatConversation.push(message);}
+      if (partial.mode === "agent") {
+        session.agentConversation.push(message);
+      } else {
+        session.chatConversation.push(message);
+      }
     }
     session.partialExecution = undefined;
     session.executionStatus = "interrupted";
@@ -2338,7 +2976,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private savePartialResponse(active: ActiveRequest): void {
-    if (!active.streamedContent && !active.streamedThinking) {return;}
+    if (!active.streamedContent && !active.streamedThinking) {
+      return;
+    }
     const message = this.withMessageMetadata({
       role: "assistant",
       content: active.streamedContent,
@@ -2346,16 +2986,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       model: this.preferences.selectedModel,
       executionStatus: active.timedOut ? "failed" : "cancelled",
     });
-    if (active.kind === "agent") {this.agentConversation.push(message);}
-    else {this.chatConversation.push(message);}
+    if (active.kind === "agent") {
+      this.agentConversation.push(message);
+    } else {
+      this.chatConversation.push(message);
+    }
   }
 
   private persistentInspector(active: ActiveRequest): InspectorSnapshot {
     return {
       phase: active.phase,
-      ...(active.inspector.metrics ? { metrics: active.inspector.metrics } : {}),
+      ...(active.inspector.metrics
+        ? { metrics: active.inspector.metrics }
+        : {}),
       events: active.inspector.events
-        .filter((event) => event.type !== "stream" && event.type !== "api-request")
+        .filter(
+          (event) => event.type !== "stream" && event.type !== "api-request",
+        )
         .slice(-100)
         .map(({ id, timestamp, type, summary, iteration }) => ({
           id,
@@ -2367,7 +3014,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     };
   }
 
-  private withMessageMetadata<T extends ConversationMessage | AgentMessage>(message: T): T {
+  private withMessageMetadata<T extends ConversationMessage | AgentMessage>(
+    message: T,
+  ): T {
     return {
       ...message,
       id: randomBytes(12).toString("hex"),
@@ -2375,20 +3024,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     };
   }
 
-  private enrichAgentMessages(messages: AgentMessage[]): AgentMessage[] {
+  private enrichAgentMessages(
+    messages: AgentMessage[],
+    workspaceUri?: string,
+  ): AgentMessage[] {
     return messages.map((message, index) => {
       const previous = this.agentConversation[index];
       if (
         previous &&
         previous.role === message.role &&
         previous.content === message.content &&
-        JSON.stringify(previous.attachments) === JSON.stringify(message.attachments) &&
+        JSON.stringify(previous.attachments) ===
+          JSON.stringify(message.attachments) &&
         previous.name === message.name &&
-        JSON.stringify(previous.tool_calls) === JSON.stringify(message.tool_calls)
+        JSON.stringify(previous.tool_calls) ===
+          JSON.stringify(message.tool_calls)
       ) {
         return previous;
       }
-      return this.withMessageMetadata(message);
+      return this.withMessageMetadata({
+        ...message,
+        ...(message.workspaceUri || !workspaceUri ? {} : { workspaceUri }),
+      });
     });
   }
 
@@ -2399,13 +3056,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       ...(message.attachments ? { attachments: message.attachments } : {}),
       ...(message.thinking ? { thinking: message.thinking } : {}),
       ...(message.name ? { name: message.name } : {}),
+      ...(message.workspaceUri ? { workspaceUri: message.workspaceUri } : {}),
       ...(message.tool_calls
         ? { tool_calls: message.tool_calls.map((call) => ({ ...call })) }
         : {}),
     };
   }
 
-  private forModelChatMessage(message: ConversationMessage): ConversationMessage {
+  private forModelChatMessage(
+    message: ConversationMessage,
+  ): ConversationMessage {
     return {
       role: message.role,
       content: message.content,
@@ -2414,7 +3074,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     };
   }
 
-  private pendingAttachmentsForSubmission(ids: string[]): AttachmentReference[] {
+  private pendingAttachmentsForSubmission(
+    ids: string[],
+  ): AttachmentReference[] {
     if (
       ids.length > 12 ||
       new Set(ids).size !== ids.length ||
@@ -2425,16 +3087,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const pending = this.currentSession.pendingAttachments ?? [];
     const references = ids.map((id) => pending.find((item) => item.id === id));
     if (references.some((item) => !item)) {
-      throw new Error("An attachment is no longer pending in this conversation. Refresh and retry.");
+      throw new Error(
+        "An attachment is no longer pending in this conversation. Refresh and retry.",
+      );
     }
-    return references.filter((item): item is AttachmentReference => item !== undefined);
+    return references.filter(
+      (item): item is AttachmentReference => item !== undefined,
+    );
   }
 
   private consumePendingAttachments(ids: string[]): void {
-    if (ids.length === 0) {return;}
+    if (ids.length === 0) {
+      return;
+    }
     const selected = new Set(ids);
-    this.currentSession.pendingAttachments =
-      (this.currentSession.pendingAttachments ?? []).filter((item) => !selected.has(item.id));
+    this.currentSession.pendingAttachments = (
+      this.currentSession.pendingAttachments ?? []
+    ).filter((item) => !selected.has(item.id));
   }
 
   private async validateModelForSubmission(
@@ -2443,13 +3112,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     agent: boolean,
   ): Promise<void> {
     const model = this.models.find((item) => item.name === modelName);
-    if (!model) {throw new Error("The selected model is no longer installed. Refresh the model list.");}
+    if (!model) {
+      throw new Error(
+        "The selected model is no longer installed. Refresh the model list.",
+      );
+    }
     let capabilities = this.modelCapabilityService.getCached(model);
     if (attachments.some((item) => item.kind === "image")) {
       try {
         capabilities = await this.modelCapabilityService.get(model);
       } catch (error) {
-        console.error(`Unable to verify capabilities for Ollama model "${modelName}".`, error);
+        console.error(
+          `Unable to verify capabilities for Ollama model "${modelName}".`,
+          error,
+        );
       }
     }
     if (this.preferences.selectedModel === modelName) {
@@ -2468,7 +3144,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       );
     }
     if (agent && capabilities.toolCalling === false) {
-      throw new Error(`Model "${modelName}" does not support tool calling and cannot run Agent mode.`);
+      throw new Error(
+        `Model "${modelName}" does not support tool calling and cannot run Agent mode.`,
+      );
     }
   }
 
@@ -2498,15 +3176,572 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     }
     const attachments = [...references.values()];
-    const totalBytes = attachments.reduce((total, item) => total + item.sizeBytes, 0);
+    const totalBytes = attachments.reduce(
+      (total, item) => total + item.sizeBytes,
+      0,
+    );
     if (totalBytes > MAX_REQUEST_ATTACHMENT_BYTES) {
       throw new Error(
         `Selected context attachments exceed the ${MAX_REQUEST_ATTACHMENT_BYTES / (1024 * 1024)} MiB per-request limit.`,
       );
     }
-    if (attachments.filter((item) => item.kind === "image").length > MAX_IMAGES_PER_REQUEST) {
-      throw new Error(`A single request can include at most ${MAX_IMAGES_PER_REQUEST} images.`);
+    if (
+      attachments.filter((item) => item.kind === "image").length >
+      MAX_IMAGES_PER_REQUEST
+    ) {
+      throw new Error(
+        `A single request can include at most ${MAX_IMAGES_PER_REQUEST} images.`,
+      );
     }
+  }
+
+  private chatSummaryMessage(): ConversationMessage | undefined {
+    const text = this.currentSession.contextMemory?.chat?.text;
+    return text
+      ? { role: "user", content: `${contextSummaryMarker}\n${text}` }
+      : undefined;
+  }
+
+  private agentSummaryFor(workspaceUri: string): ContextSummary | undefined {
+    return this.currentSession.contextMemory?.agent.find(
+      (summary) => summary.workspaceUri === workspaceUri,
+    );
+  }
+
+  private agentSummaryMessage(summary: ContextSummary): AgentMessage {
+    return {
+      role: "user",
+      name: "context_summary",
+      content: `${contextSummaryMarker}\n${summary.text}`,
+    };
+  }
+
+  private agentConversationForWorkspace(
+    workspaceUri: string,
+    summarizedMessageCount: number,
+  ): AgentMessage[] {
+    return this.agentConversation.filter(
+      (message, index) =>
+        index >= summarizedMessageCount &&
+        message.workspaceUri === workspaceUri,
+    );
+  }
+
+  private getCompactionCandidate(
+    mode: "chat" | "agent",
+    workspaceUri?: string,
+  ): ContextCompactionCandidate {
+    if (mode === "chat") {
+      const summary = this.currentSession.contextMemory?.chat;
+      const start = summary?.summarizedMessageCount ?? 0;
+      const turns: Array<{ start: number; end: number }> = [];
+      let turnStart = 0;
+      for (let index = 0; index < this.chatConversation.length; index += 1) {
+        if (this.chatConversation[index].role === "user" && index > turnStart) {
+          turns.push({ start: turnStart, end: index });
+          turnStart = index;
+        }
+      }
+      if (turnStart < this.chatConversation.length) {
+        turns.push({ start: turnStart, end: this.chatConversation.length });
+      }
+      const compactableTurns = turns.slice(0, Math.max(0, turns.length - 2));
+      const messages: ConversationMessage[] = [];
+      const offsets: number[] = [];
+      for (const turn of compactableTurns) {
+        const last = this.chatConversation[turn.end - 1];
+        if (
+          last?.role !== "assistant" ||
+          last.executionStatus === "cancelled" ||
+          last.executionStatus === "failed" ||
+          last.executionStatus === "interrupted"
+        ) {
+          break;
+        }
+        for (
+          let index = Math.max(start, turn.start);
+          index < turn.end;
+          index += 1
+        ) {
+          messages.push(this.chatConversation[index]);
+          offsets.push(index);
+        }
+      }
+      return { messages, offsets, ...(summary ? { summary } : {}) };
+    }
+
+    if (!workspaceUri) {
+      return { messages: [], offsets: [] };
+    }
+    const summary = this.agentSummaryFor(workspaceUri);
+    const start = summary?.summarizedMessageCount ?? 0;
+    const workspaceMessages = this.agentConversation
+      .map((message, index) => ({ message, index }))
+      .filter(
+        ({ message, index }) =>
+          index >= start && message.workspaceUri === workspaceUri,
+      );
+    const turns: Array<Array<{ message: AgentMessage; index: number }>> = [];
+    let turn: Array<{ message: AgentMessage; index: number }> = [];
+    for (const entry of workspaceMessages) {
+      if (entry.message.role === "user" && turn.length > 0) {
+        turns.push(turn);
+        turn = [];
+      }
+      turn.push(entry);
+    }
+    if (turn.length > 0) {
+      turns.push(turn);
+    }
+
+    const compactableTurns = turns.slice(0, Math.max(0, turns.length - 2));
+    const messages: AgentMessage[] = [];
+    const offsets: number[] = [];
+    for (const candidate of compactableTurns) {
+      const final = candidate.at(-1)?.message;
+      if (
+        final?.role !== "assistant" ||
+        (final.tool_calls?.length ?? 0) > 0 ||
+        final.executionStatus === "cancelled" ||
+        final.executionStatus === "failed" ||
+        final.executionStatus === "interrupted" ||
+        !this.hasCompleteHistoricalToolSequence(
+          candidate.map((entry) => entry.message),
+        )
+      ) {
+        break;
+      }
+      for (const entry of candidate) {
+        messages.push(entry.message);
+        offsets.push(entry.index);
+      }
+    }
+    return {
+      messages,
+      offsets,
+      ...(summary ? { summary } : {}),
+      workspaceUri,
+    };
+  }
+
+  private hasCompleteHistoricalToolSequence(turn: AgentMessage[]): boolean {
+    for (let index = 0; index < turn.length; index += 1) {
+      const message = turn[index];
+      const calls =
+        message.role === "assistant" ? (message.tool_calls ?? []) : [];
+      if (calls.length === 0) {
+        continue;
+      }
+      const results = turn
+        .slice(index + 1)
+        .filter((item) => item.role === "tool");
+      if (
+        results.length < calls.length ||
+        calls.some(
+          (call, callIndex) => results[callIndex]?.name !== call.function.name,
+        )
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private async maybeAutoCompact(
+    view: vscode.WebviewView,
+    mode: "chat" | "agent",
+    model: string,
+    options: ChatRequestPayload["options"],
+    messages: ConversationMessage[] | AgentMessage[],
+    active: ActiveRequest,
+    workspaceUri?: string,
+    service?: AgentService,
+    excludePriorToolHistory = false,
+    contextPrefix: AgentMessage[] = [],
+  ): Promise<void> {
+    if (
+      this.preferences.autoCompactContext === false ||
+      this.contextCompactionInProgress ||
+      this.pendingApprovals.size > 0 ||
+      active.controller.signal.aborted
+    ) {
+      return;
+    }
+    const allocation =
+      mode === "chat"
+        ? estimateChatContextAllocation(
+            messages as ConversationMessage[],
+            options,
+            0,
+            this.preferences.reservedOutputTokens,
+          )
+        : estimateAgentContextAllocation(
+            [...contextPrefix, ...(messages as AgentMessage[])],
+            options,
+            service?.toolDefinitions ?? [],
+            AgentService.builtInSystemPrompt,
+            0,
+            this.preferences.reservedOutputTokens,
+          );
+    const threshold = this.preferences.contextCompactionThreshold ?? 85;
+    if (allocation.utilization * 100 < threshold) {
+      return;
+    }
+    const candidate = this.getCompactionCandidate(mode, workspaceUri);
+    if (candidate.messages.length === 0) {
+      this.addEvent(
+        active,
+        "context-budget",
+        `Estimated context is ${Math.round(allocation.utilization * 100)}%; no complete older turns are eligible for compaction.`,
+        allocation,
+        active.currentIteration,
+      );
+      return;
+    }
+    try {
+      await this.performContextCompaction(
+        view,
+        mode,
+        model,
+        options,
+        candidate,
+        active,
+      );
+    } catch (error) {
+      if (active.controller.signal.aborted) {
+        throw error;
+      }
+      const message = this.errorMessage(error);
+      console.warn(
+        "Automatic context compaction did not complete; preserving existing context.",
+        error,
+      );
+      this.addEvent(
+        active,
+        "context-compaction-failed",
+        message,
+        undefined,
+        active.currentIteration,
+      );
+      await this.post(view, {
+        type: "contextCompaction",
+        state: "failed",
+        message: `Automatic compaction failed; existing history was preserved. ${message}`,
+      });
+    }
+    if (excludePriorToolHistory) {
+      this.addEvent(
+        active,
+        "workspace-context",
+        "Tool history from the previous workspace is excluded from this request.",
+      );
+    }
+  }
+
+  private async compactCurrentContext(view: vscode.WebviewView): Promise<void> {
+    if (this.activeRequests.size > 0 || this.pendingApprovals.size > 0) {
+      await this.post(view, {
+        type: "contextCompaction",
+        state: "failed",
+        message:
+          "Finish or stop active inference and resolve approvals before compacting context.",
+      });
+      return;
+    }
+    if (this.contextCompactionInProgress) {
+      await this.post(view, {
+        type: "contextCompaction",
+        state: "progress",
+        message: "A context compaction is already running.",
+      });
+      return;
+    }
+    const mode = this.preferences.mode;
+    const workspaceUri =
+      mode === "agent" ? this.currentSession.workspaceUri : undefined;
+    if (mode === "agent" && !workspaceUri) {
+      await this.post(view, {
+        type: "contextCompaction",
+        state: "failed",
+        message: "Run Agent mode in a workspace before compacting its context.",
+      });
+      return;
+    }
+    const candidate = this.getCompactionCandidate(mode, workspaceUri);
+    const controller = new AbortController();
+    this.contextCompactionController = controller;
+    try {
+      await this.performContextCompaction(
+        view,
+        mode,
+        this.preferences.selectedModel ?? "",
+        {
+          num_ctx: this.preferences.numCtx,
+          ...(this.preferences.temperature === undefined
+            ? {}
+            : { temperature: this.preferences.temperature }),
+          ...(this.preferences.numPredict === undefined
+            ? {}
+            : { num_predict: this.preferences.numPredict }),
+          ...(this.preferences.reasoningEffort === undefined
+            ? {}
+            : { think: this.preferences.reasoningEffort }),
+        },
+        candidate,
+        undefined,
+        controller.signal,
+      );
+    } catch (error) {
+      const cancelled = controller.signal.aborted;
+      const message = this.errorMessage(error);
+      await this.post(view, {
+        type: "contextCompaction",
+        state: cancelled ? "cancelled" : "failed",
+        message: cancelled
+          ? "Context compaction cancelled. Existing history and summary are unchanged."
+          : `Context compaction failed. Existing history and summary are unchanged. ${message}`,
+      });
+    } finally {
+      if (this.contextCompactionController === controller) {
+        this.contextCompactionController = undefined;
+      }
+    }
+  }
+
+  private async performContextCompaction(
+    view: vscode.WebviewView,
+    mode: "chat" | "agent",
+    model: string,
+    options: ChatRequestPayload["options"],
+    candidate: ContextCompactionCandidate,
+    active?: ActiveRequest,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (!this.storageReady || this.currentSession.readOnly) {
+      throw new Error(
+        "Context summaries cannot be updated because this session is not writable.",
+      );
+    }
+    if (!model) {
+      throw new Error("Select an Ollama model before compacting context.");
+    }
+    if (candidate.messages.length === 0) {
+      throw new Error(
+        "No complete older conversation turns are eligible for compaction.",
+      );
+    }
+    if (this.contextCompactionInProgress) {
+      throw new Error("A context compaction is already running.");
+    }
+    this.contextCompactionInProgress = true;
+    const controller = signal ? undefined : new AbortController();
+    const compactionSignal = signal ?? controller?.signal;
+    if (!compactionSignal) {
+      throw new Error("Unable to start context compaction.");
+    }
+    const summaryTokenBudget = this.preferences.summaryTokenBudget ?? 256;
+    await this.post(view, {
+      type: "contextCompaction",
+      state: "started",
+      message: `Preparing ${candidate.messages.length} complete historical messages for compaction.`,
+    });
+    try {
+      const result = await this.contextCompactor.compact(
+        mode,
+        model,
+        options,
+        candidate.summary,
+        candidate.messages,
+        summaryTokenBudget,
+        compactionSignal,
+        (progress) => {
+          const message =
+            `Summarizing ${progress.summarizedMessages} messages ` +
+            `(batch ${progress.completedBatches}/${progress.totalBatches})…`;
+          void this.post(view, {
+            type: "contextCompaction",
+            state: "progress",
+            message,
+          });
+          if (active) {
+            this.addEvent(
+              active,
+              "context-compaction",
+              message,
+              progress,
+              active.currentIteration,
+            );
+            this.scheduleInspectorUpdate(active.requestId, active);
+          }
+        },
+      );
+      if (compactionSignal.aborted) {
+        throw new Error("Context compaction was cancelled.");
+      }
+      const lastOffset = candidate.offsets[result.summarizedMessages - 1];
+      if (lastOffset === undefined) {
+        throw new Error(
+          "Context compaction did not complete a historical message.",
+        );
+      }
+      const nextSummary: ContextSummary = {
+        text: result.text,
+        summarizedMessageCount: lastOffset + 1,
+        updatedAt: Date.now(),
+        ...(candidate.workspaceUri
+          ? { workspaceUri: candidate.workspaceUri }
+          : {}),
+      };
+      const memory = this.currentSession.contextMemory ?? {
+        schemaVersion: 1 as const,
+        agent: [],
+      };
+      if (mode === "chat") {
+        this.currentSession.contextMemory = { ...memory, chat: nextSummary };
+      } else {
+        const summaries = memory.agent.filter(
+          (summary) => summary.workspaceUri !== candidate.workspaceUri,
+        );
+        summaries.push(nextSummary);
+        this.currentSession.contextMemory = {
+          ...memory,
+          agent: summaries.slice(-20),
+        };
+      }
+      this.currentSession.updatedAt = Date.now();
+      await this.persistCurrentSession();
+      const message =
+        `Compacted ${result.summarizedMessages} historical messages into a ` +
+        `~${summaryTokenBudget}-token reference summary. The transcript is unchanged.`;
+      if (active) {
+        this.addEvent(
+          active,
+          "context-compaction",
+          message,
+          {
+            mode,
+            summarizedMessages: result.summarizedMessages,
+            summaryTokenBudget,
+          },
+          active.currentIteration,
+        );
+        this.scheduleInspectorUpdate(active.requestId, active);
+      } else {
+        this.addPersistentContextEvent(message, {
+          mode,
+          summarizedMessages: result.summarizedMessages,
+          summaryTokenBudget,
+        });
+      }
+      await this.post(view, {
+        type: "contextCompaction",
+        state: "succeeded",
+        message,
+      });
+      await this.postState(view);
+    } finally {
+      this.contextCompactionInProgress = false;
+      if (controller && this.contextCompactionController === controller) {
+        this.contextCompactionController = undefined;
+      }
+    }
+  }
+
+  private async clearContextSummary(view: vscode.WebviewView): Promise<void> {
+    if (this.activeRequests.size > 0 || this.pendingApprovals.size > 0) {
+      await this.post(view, {
+        type: "contextCompaction",
+        state: "failed",
+        message:
+          "Finish or stop active inference and resolve approvals before clearing summaries.",
+      });
+      return;
+    }
+    if (this.contextCompactionInProgress) {
+      await this.post(view, {
+        type: "contextCompaction",
+        state: "failed",
+        message:
+          "Wait for context compaction to finish before clearing its summary.",
+      });
+      return;
+    }
+    const mode = this.preferences.mode;
+    const workspaceUri = this.currentSession.workspaceUri;
+    const memory = this.currentSession.contextMemory;
+    if (memory) {
+      if (mode === "chat") {
+        delete memory.chat;
+      } else {
+        memory.agent = memory.agent.filter(
+          (summary) => summary.workspaceUri !== workspaceUri,
+        );
+      }
+      if (!memory.chat && memory.agent.length === 0) {
+        this.currentSession.contextMemory = undefined;
+      }
+    }
+    this.addPersistentContextEvent(
+      mode === "chat"
+        ? "Cleared the Chat context summary; original transcript messages remain available."
+        : "Cleared the current workspace Agent summary; original transcript messages remain available.",
+      { mode, workspaceUri },
+    );
+    await this.persistCurrentSession();
+    await this.post(view, {
+      type: "contextCompaction",
+      state: "succeeded",
+      message:
+        "Context summary cleared. The original conversation transcript was not changed.",
+    });
+    await this.postState(view);
+  }
+
+  private addPersistentContextEvent(summary: string, details?: unknown): void {
+    const status = this.currentSession.executionStatus;
+
+    const phase: ExecutionPhase =
+      status === "idle"
+        ? "completed"
+        : status === "running"
+          ? "processing-request"
+          : status;
+
+    const inspector: InspectorSnapshot = this.currentSession.lastInspector ?? {
+      phase,
+      events: [],
+    };
+
+    const events = inspector.events;
+
+    inspector.events = [
+      ...events,
+      {
+        id: (events.at(-1)?.id ?? 0) + 1,
+        timestamp: new Date().toISOString(),
+        type: "context-memory",
+        summary,
+        ...(details === undefined ? {} : { details }),
+      },
+    ].slice(-100);
+
+    this.currentSession.lastInspector = inspector;
+  }
+
+  private recordContextAllocation(active: ActiveRequest): void {
+    const allocation: ContextAllocation | undefined =
+      active.inspector.contextAllocation;
+    if (!allocation) {
+      return;
+    }
+    this.addEvent(
+      active,
+      "context-budget",
+      `Estimated input ${allocation.estimatedInputTokens} / ${allocation.availableInputTokens} tokens (${Math.round(allocation.utilization * 100)}%).`,
+      allocation,
+      active.currentIteration,
+    );
+    this.scheduleInspectorUpdate(active.requestId, active);
   }
 
   private async resolveAgentMessage(
@@ -2539,7 +3774,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const resolvedAttachments: ResolvedAttachmentContext[] = [];
     for (const reference of attachments) {
       if (reference.kind === "image") {
-        const bytes = await this.attachmentService.readImage(sessionId, reference);
+        const bytes = await this.attachmentService.readImage(
+          sessionId,
+          reference,
+        );
         images.push(bytes.toString("base64"));
         resolvedAttachments.push({ reference });
         continue;
@@ -2559,19 +3797,29 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       messages: payload.messages.map((message) => ({
         ...message,
         ...(message.images
-          ? { images: message.images.map(() => "[image data omitted from inspector]") }
+          ? {
+              images: message.images.map(
+                () => "[image data omitted from inspector]",
+              ),
+            }
           : {}),
       })),
     };
   }
 
-  private redactAgentPayload(payload: import("./types").OllamaAgentPayload): import("./types").OllamaAgentPayload {
+  private redactAgentPayload(
+    payload: import("./types").OllamaAgentPayload,
+  ): import("./types").OllamaAgentPayload {
     return {
       ...payload,
       messages: payload.messages.map((message) => ({
         ...message,
         ...(message.images
-          ? { images: message.images.map(() => "[image data omitted from inspector]") }
+          ? {
+              images: message.images.map(
+                () => "[image data omitted from inspector]",
+              ),
+            }
           : {}),
       })),
     };
@@ -2596,7 +3844,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     while (active.inspector.events.length > 300) {
       active.inspector.events.shift();
     }
-    let size = Buffer.byteLength(JSON.stringify(active.inspector.events), "utf8");
+    let size = Buffer.byteLength(
+      JSON.stringify(active.inspector.events),
+      "utf8",
+    );
     while (size > 3 * 1024 * 1024 && active.inspector.events.length > 1) {
       active.inspector.events.shift();
       size = Buffer.byteLength(JSON.stringify(active.inspector.events), "utf8");
@@ -2608,9 +3859,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const options = active.inspector.request?.payload.options;
     const elapsedMs = Math.max(0, Date.now() - active.startedAt);
     const requestActive = this.activeRequests.get(active.requestId) === active;
-    const generatedTokens = requestActive
-      ? undefined
-      : active.stats?.evalCount;
+    const generatedTokens = requestActive ? undefined : active.stats?.evalCount;
     const estimatedTokens = Math.ceil(
       (active.streamedContent.length + active.streamedThinking.length) / 4,
     );
@@ -2666,19 +3915,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             generatedTokens,
             ...(generationMs === undefined || generationMs === 0
               ? {}
-              : { generationTokensPerSecond: (generatedTokens * 1000) / generationMs }),
+              : {
+                  generationTokensPerSecond:
+                    (generatedTokens * 1000) / generationMs,
+                }),
           }),
       ...(totalInferenceMs === undefined ? {} : { totalInferenceMs }),
       generatedTokensEstimated: generatedTokens === undefined,
       ...(promptTokens === undefined ? {} : { promptTokens }),
-      ...(promptEvaluationMs === undefined
-        ? {}
-        : { promptEvaluationMs }),
+      ...(promptEvaluationMs === undefined ? {} : { promptEvaluationMs }),
       ...(promptTokens === undefined ||
-        promptEvaluationMs === undefined ||
-        promptEvaluationMs === 0
+      promptEvaluationMs === undefined ||
+      promptEvaluationMs === 0
         ? {}
-        : { promptTokensPerSecond: (promptTokens * 1000) / promptEvaluationMs }),
+        : {
+            promptTokensPerSecond: (promptTokens * 1000) / promptEvaluationMs,
+          }),
       ...(modelLoadMs === undefined ? {} : { modelLoadMs }),
       iterations: active.iterations,
       executedTools: active.executedTools,
@@ -2694,27 +3946,45 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     const previous = active.stats ?? {};
     active.stats = {
-      ...(previous.totalDurationNs === undefined && stats.totalDurationNs === undefined
+      ...(previous.totalDurationNs === undefined &&
+      stats.totalDurationNs === undefined
         ? {}
-        : { totalDurationNs: (previous.totalDurationNs ?? 0) + (stats.totalDurationNs ?? 0) }),
-      ...(previous.loadDurationNs === undefined && stats.loadDurationNs === undefined
+        : {
+            totalDurationNs:
+              (previous.totalDurationNs ?? 0) + (stats.totalDurationNs ?? 0),
+          }),
+      ...(previous.loadDurationNs === undefined &&
+      stats.loadDurationNs === undefined
         ? {}
-        : { loadDurationNs: (previous.loadDurationNs ?? 0) + (stats.loadDurationNs ?? 0) }),
-      ...(previous.promptEvalCount === undefined && stats.promptEvalCount === undefined
+        : {
+            loadDurationNs:
+              (previous.loadDurationNs ?? 0) + (stats.loadDurationNs ?? 0),
+          }),
+      ...(previous.promptEvalCount === undefined &&
+      stats.promptEvalCount === undefined
         ? {}
-        : { promptEvalCount: (previous.promptEvalCount ?? 0) + (stats.promptEvalCount ?? 0) }),
-      ...(previous.promptEvalDurationNs === undefined && stats.promptEvalDurationNs === undefined
+        : {
+            promptEvalCount:
+              (previous.promptEvalCount ?? 0) + (stats.promptEvalCount ?? 0),
+          }),
+      ...(previous.promptEvalDurationNs === undefined &&
+      stats.promptEvalDurationNs === undefined
         ? {}
         : {
             promptEvalDurationNs:
-              (previous.promptEvalDurationNs ?? 0) + (stats.promptEvalDurationNs ?? 0),
+              (previous.promptEvalDurationNs ?? 0) +
+              (stats.promptEvalDurationNs ?? 0),
           }),
       ...(previous.evalCount === undefined && stats.evalCount === undefined
         ? {}
         : { evalCount: (previous.evalCount ?? 0) + (stats.evalCount ?? 0) }),
-      ...(previous.evalDurationNs === undefined && stats.evalDurationNs === undefined
+      ...(previous.evalDurationNs === undefined &&
+      stats.evalDurationNs === undefined
         ? {}
-        : { evalDurationNs: (previous.evalDurationNs ?? 0) + (stats.evalDurationNs ?? 0) }),
+        : {
+            evalDurationNs:
+              (previous.evalDurationNs ?? 0) + (stats.evalDurationNs ?? 0),
+          }),
     };
   }
 
@@ -2723,15 +3993,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     active.inspector.metrics = this.metricsFor(active);
   }
 
-  private scheduleInspectorUpdate(requestId: string, active: ActiveRequest): void {
-    if (active.inspectorPostTimer) {return;}
+  private scheduleInspectorUpdate(
+    requestId: string,
+    active: ActiveRequest,
+  ): void {
+    if (active.inspectorPostTimer) {
+      return;
+    }
     active.inspectorPostTimer = setTimeout(() => {
       active.inspectorPostTimer = undefined;
       void this.publishInspector(requestId, active);
     }, 100);
   }
 
-  private async publishInspector(requestId: string, active: ActiveRequest): Promise<void> {
+  private async publishInspector(
+    requestId: string,
+    active: ActiveRequest,
+  ): Promise<void> {
     this.refreshInspector(active);
     const events = active.inspector.events.filter(
       (event) => event.id > active.lastInspectorEventId,
@@ -2747,22 +4025,32 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private startModelPolling(): void {
-    if (this.pollingTimer || this.disposed) {return;}
+    if (this.pollingTimer || this.disposed) {
+      return;
+    }
     void this.pollRunningModels();
     this.pollingTimer = setInterval(() => {
-      if (this.activeRequests.size > 0) {void this.pollRunningModels();}
+      if (this.activeRequests.size > 0) {
+        void this.pollRunningModels();
+      }
     }, 2000);
   }
 
   private async pollRunningModels(): Promise<void> {
-    if (this.pollController) {return;}
+    if (this.pollController) {
+      return;
+    }
     const requestId = this.latestExecution?.requestId;
     const active = requestId ? this.activeRequests.get(requestId) : undefined;
-    if (!requestId || !active) {return;}
+    if (!requestId || !active) {
+      return;
+    }
     const controller = new AbortController();
     this.pollController = controller;
     try {
-      const running = await this.ollamaService.getRunningModels(controller.signal);
+      const running = await this.ollamaService.getRunningModels(
+        controller.signal,
+      );
       if (
         controller.signal.aborted ||
         this.activeRequests.get(requestId) !== active
@@ -2776,28 +4064,49 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       active.loadedModel = loaded;
       if (
         loaded &&
-        (!previous || previous.size !== loaded.size || previous.sizeVram !== loaded.sizeVram)
+        (!previous ||
+          previous.size !== loaded.size ||
+          previous.sizeVram !== loaded.sizeVram)
       ) {
-        this.addEvent(active, "model-loaded", "Loaded model status observed", loaded);
-        if (active.phase === "loading-model") {active.phase = "processing-request";}
-      } else if (!loaded && active.streamedContent.length === 0 && active.streamedThinking.length === 0) {
+        this.addEvent(
+          active,
+          "model-loaded",
+          "Loaded model status observed",
+          loaded,
+        );
+        if (active.phase === "loading-model") {
+          active.phase = "processing-request";
+        }
+      } else if (
+        !loaded &&
+        active.streamedContent.length === 0 &&
+        active.streamedThinking.length === 0
+      ) {
         active.phase = "loading-model";
       }
       this.scheduleInspectorUpdate(requestId, active);
     } catch (error) {
       if (!controller.signal.aborted && !active.pollErrorReported) {
         active.pollErrorReported = true;
-        this.addEvent(active, "monitor-error", `Unable to read Ollama /api/ps: ${this.errorMessage(error)}`);
+        this.addEvent(
+          active,
+          "monitor-error",
+          `Unable to read Ollama /api/ps: ${this.errorMessage(error)}`,
+        );
         this.scheduleInspectorUpdate(requestId, active);
       }
     } finally {
-      if (this.pollController === controller) {this.pollController = undefined;}
+      if (this.pollController === controller) {
+        this.pollController = undefined;
+      }
     }
   }
 
   private getStateSnapshot(): WebviewStateSnapshot {
     const active = this.latestExecution;
-    if (active) {this.refreshInspector(active);}
+    if (active) {
+      this.refreshInspector(active);
+    }
     return {
       preferences: this.preferences,
       models: this.models.map((model) => ({
@@ -2807,6 +4116,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       })),
       sessions: this.sessionSummaries(),
       currentSessionId: this.currentSession.id,
+      ...(this.currentSession.workspaceUri
+        ? { workspaceUri: this.currentSession.workspaceUri }
+        : {}),
       sessionStorage: this.storageInfo,
       status: this.status,
       chatConversation: this.chatConversation,
@@ -2836,8 +4148,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       ...(this.currentSession.lastInspector
         ? { lastInspector: this.currentSession.lastInspector }
         : {}),
+      ...(this.currentSession.contextMemory
+        ? { contextMemory: this.currentSession.contextMemory }
+        : {}),
       ...(this.pendingApprovals.size > 0
-        ? { pendingApproval: this.pendingApprovals.values().next().value?.approval }
+        ? {
+            pendingApproval: this.pendingApprovals.values().next().value
+              ?.approval,
+          }
         : {}),
     };
   }
@@ -2847,23 +4165,31 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const delivered = await this.post(view, { type: "stateSync", state });
     const execution = state.activeExecution;
     if (delivered && execution) {
-      const active = this.activeRequests.get(execution.requestId) ??
+      const active =
+        this.activeRequests.get(execution.requestId) ??
         (this.latestExecution?.requestId === execution.requestId
           ? this.latestExecution
           : undefined);
       const lastEventId = execution.inspector.events.at(-1)?.id;
       if (active && lastEventId !== undefined) {
-        active.lastInspectorEventId = Math.max(active.lastInspectorEventId, lastEventId);
+        active.lastInspectorEventId = Math.max(
+          active.lastInspectorEventId,
+          lastEventId,
+        );
       }
     }
   }
 
   private async postStateToCurrent(): Promise<void> {
-    if (this.currentView) {await this.postState(this.currentView);}
+    if (this.currentView) {
+      await this.postState(this.currentView);
+    }
   }
 
   private async postToCurrent(message: ExtensionResponse): Promise<boolean> {
-    if (!this.currentView) {return false;}
+    if (!this.currentView) {
+      return false;
+    }
     return this.post(this.currentView, message);
   }
 
@@ -2872,28 +4198,41 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   async deactivate(): Promise<void> {
-    if (this.deactivation) {return this.deactivation;}
+    if (this.deactivation) {
+      return this.deactivation;
+    }
     this.deactivation = (async () => {
       this.disposed = true;
       this.windowStateListener.dispose();
       this.configurationListener.dispose();
-      if (this.pollingTimer) {clearInterval(this.pollingTimer);}
+      if (this.pollingTimer) {
+        clearInterval(this.pollingTimer);
+      }
       this.pollingTimer = undefined;
-      if (this.sessionSaveTimer) {clearTimeout(this.sessionSaveTimer);}
+      if (this.sessionSaveTimer) {
+        clearTimeout(this.sessionSaveTimer);
+      }
       this.sessionSaveTimer = undefined;
       this.pollController?.abort();
       this.pollController = undefined;
       this.modelRefreshController?.abort();
       this.modelRefreshController = undefined;
-      for (const active of this.activeRequests.values()) {active.controller.abort();}
+      for (const active of this.activeRequests.values()) {
+        active.controller.abort();
+      }
       if (this.activeRequests.size > 0) {
-        await new Promise<void>((resolve) => this.requestsDrainedWaiters.add(resolve));
+        await new Promise<void>((resolve) =>
+          this.requestsDrainedWaiters.add(resolve),
+        );
       }
       try {
         await this.sessionSavePromise;
         await this.persistCurrentSession();
       } catch (error) {
-        console.error("Unable to flush session state during extension deactivation.", error);
+        console.error(
+          "Unable to flush session state during extension deactivation.",
+          error,
+        );
       }
       await this.sessionStore.releaseSessionLock(this.currentSessionLease);
       this.currentSessionLease = undefined;
@@ -3025,7 +4364,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     ) {
       return { type: "searchSessions", query: message.query };
     }
-    if (message.type === "switchSession" && this.validSessionId(message.sessionId)) {
+    if (
+      message.type === "switchSession" &&
+      this.validSessionId(message.sessionId)
+    ) {
       return { type: "switchSession", sessionId: message.sessionId };
     }
     if (
@@ -3034,13 +4376,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       typeof message.title === "string" &&
       message.title.length <= 200
     ) {
-      return { type: "renameSession", sessionId: message.sessionId, title: message.title };
+      return {
+        type: "renameSession",
+        sessionId: message.sessionId,
+        title: message.title,
+      };
     }
-    if (message.type === "deleteSession" && this.validSessionId(message.sessionId)) {
+    if (
+      message.type === "deleteSession" &&
+      this.validSessionId(message.sessionId)
+    ) {
       return { type: "deleteSession", sessionId: message.sessionId };
     }
     if (message.type === "cancel" && this.validId(message.requestId)) {
       return { type: "cancel", requestId: message.requestId };
+    }
+    if (
+      message.type === "compactContext" ||
+      message.type === "clearContextSummary" ||
+      message.type === "cancelContextCompaction"
+    ) {
+      return { type: message.type };
     }
     if (
       message.type === "approveTool" &&
@@ -3083,7 +4439,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private validatePreferences(value: Record<string, unknown>): ChatPreferences {
     if (
       (value.selectedModel !== undefined &&
-        (typeof value.selectedModel !== "string" || value.selectedModel.length > 200)) ||
+        (typeof value.selectedModel !== "string" ||
+          value.selectedModel.length > 200)) ||
       (value.mode !== "chat" && value.mode !== "agent") ||
       typeof value.systemPrompt !== "string" ||
       value.systemPrompt.length > 20_000 ||
@@ -3105,6 +4462,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         value.reasoningEffort !== "low" &&
         value.reasoningEffort !== "medium" &&
         value.reasoningEffort !== "high") ||
+      (value.autoCompactContext !== undefined &&
+        typeof value.autoCompactContext !== "boolean") ||
+      (value.contextCompactionThreshold !== undefined &&
+        (typeof value.contextCompactionThreshold !== "number" ||
+          !Number.isInteger(value.contextCompactionThreshold) ||
+          value.contextCompactionThreshold < 70 ||
+          value.contextCompactionThreshold > 95)) ||
+      (value.reservedOutputTokens !== undefined &&
+        (typeof value.reservedOutputTokens !== "number" ||
+          !Number.isInteger(value.reservedOutputTokens) ||
+          value.reservedOutputTokens < 64 ||
+          value.reservedOutputTokens > 32768)) ||
+      (value.summaryTokenBudget !== undefined &&
+        (typeof value.summaryTokenBudget !== "number" ||
+          !Number.isInteger(value.summaryTokenBudget) ||
+          value.summaryTokenBudget < 64 ||
+          value.summaryTokenBudget > 2048)) ||
       typeof value.historyEnabled !== "boolean" ||
       typeof value.maxIterations !== "number" ||
       !Number.isInteger(value.maxIterations) ||
@@ -3127,17 +4501,36 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         ? { numPredict: value.numPredict }
         : {}),
       ...(value.reasoningEffort === "low" ||
-        value.reasoningEffort === "medium" ||
-        value.reasoningEffort === "high"
+      value.reasoningEffort === "medium" ||
+      value.reasoningEffort === "high"
         ? { reasoningEffort: value.reasoningEffort }
         : {}),
+      autoCompactContext: value.autoCompactContext !== false,
+      contextCompactionThreshold:
+        typeof value.contextCompactionThreshold === "number"
+          ? value.contextCompactionThreshold
+          : 85,
+      reservedOutputTokens:
+        typeof value.reservedOutputTokens === "number"
+          ? value.reservedOutputTokens
+          : 512,
+      summaryTokenBudget:
+        typeof value.summaryTokenBudget === "number"
+          ? value.summaryTokenBudget
+          : 256,
       historyEnabled: value.historyEnabled,
       maxIterations: value.maxIterations,
     };
   }
 
-  private validatePayload(value: Record<string, unknown>, agent: false): ChatRequestPayload;
-  private validatePayload(value: Record<string, unknown>, agent: true): AgentPayload;
+  private validatePayload(
+    value: Record<string, unknown>,
+    agent: false,
+  ): ChatRequestPayload;
+  private validatePayload(
+    value: Record<string, unknown>,
+    agent: true,
+  ): AgentPayload;
   private validatePayload(
     value: Record<string, unknown>,
     agent: boolean,
@@ -3176,13 +4569,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       validatedOptions.temperature = options.temperature;
     }
     if (options.num_predict !== undefined) {
-      if (!Number.isInteger(options.num_predict) || Number(options.num_predict) < 1) {
+      if (
+        !Number.isInteger(options.num_predict) ||
+        Number(options.num_predict) < 1
+      ) {
         throw new Error("Invalid maximum output token count.");
       }
       validatedOptions.num_predict = Number(options.num_predict);
     }
     if (options.think !== undefined) {
-      if (options.think !== "low" && options.think !== "medium" && options.think !== "high") {
+      if (
+        options.think !== "low" &&
+        options.think !== "medium" &&
+        options.think !== "high"
+      ) {
         throw new Error("Invalid reasoning effort.");
       }
       validatedOptions.think = options.think;
@@ -3196,7 +4596,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       ) {
         throw new Error("Agent iteration limit must be from 1 to 16.");
       }
-      const messages = value.messages.map((item) => this.validateAgentMessage(item));
+      const messages = value.messages.map((item) =>
+        this.validateAgentMessage(item),
+      );
       return {
         model: value.model,
         messages,
@@ -3205,7 +4607,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         maxIterations: value.maxIterations,
       };
     }
-    const messages = value.messages.map((item) => this.validateChatMessage(item));
+    const messages = value.messages.map((item) =>
+      this.validateChatMessage(item),
+    );
     return {
       model: value.model,
       messages,
@@ -3217,7 +4621,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private validateChatMessage(value: unknown): ConversationMessage {
     if (
       !this.isRecord(value) ||
-      (value.role !== "system" && value.role !== "user" && value.role !== "assistant") ||
+      (value.role !== "system" &&
+        value.role !== "user" &&
+        value.role !== "assistant") ||
       typeof value.content !== "string" ||
       value.content.length > 256 * 1024 ||
       (value.thinking !== undefined && typeof value.thinking !== "string") ||
@@ -3228,7 +4634,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return {
       role: value.role,
       content: value.content,
-      ...(typeof value.thinking === "string" ? { thinking: value.thinking } : {}),
+      ...(typeof value.thinking === "string"
+        ? { thinking: value.thinking }
+        : {}),
     };
   }
 
@@ -3247,7 +4655,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       throw new Error("Invalid agent conversation message.");
     }
     const message: AgentMessage = { role: value.role, content: value.content };
-    if (typeof value.thinking === "string") {message.thinking = value.thinking;}
+    if (typeof value.thinking === "string") {
+      message.thinking = value.thinking;
+    }
     if (typeof value.name === "string" && value.name.length <= 100) {
       message.name = value.name;
     } else if (value.name !== undefined) {
@@ -3257,7 +4667,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (value.role !== "assistant") {
         throw new Error("Only assistant messages may contain tool calls.");
       }
-      if (!Array.isArray(value.tool_calls)) {throw new Error("Invalid tool calls.");}
+      if (!Array.isArray(value.tool_calls)) {
+        throw new Error("Invalid tool calls.");
+      }
       message.tool_calls = value.tool_calls.map((call) => {
         if (
           !this.isRecord(call) ||
@@ -3292,11 +4704,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private validateAttachmentIds(value: unknown): string[] {
-    if (value === undefined) {return [];}
+    if (value === undefined) {
+      return [];
+    }
     if (
       !Array.isArray(value) ||
       value.length > 12 ||
-      !value.every((item) => typeof item === "string" && /^[a-f0-9]{32}$/.test(item)) ||
+      !value.every(
+        (item) => typeof item === "string" && /^[a-f0-9]{32}$/.test(item),
+      ) ||
       new Set(value).size !== value.length
     ) {
       throw new Error("Invalid attachment identifiers.");
@@ -3315,7 +4731,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     try {
       return await webviewView.webview.postMessage(message);
     } catch (error) {
-      console.error(`Unable to post ${message.type} to the chat webview.`, error);
+      console.error(
+        `Unable to post ${message.type} to the chat webview.`,
+        error,
+      );
       return false;
     }
   }
@@ -3325,7 +4744,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : "An unexpected error occurred.";
+    return error instanceof Error
+      ? error.message
+      : "An unexpected error occurred.";
   }
 
   private getHtml(webview: vscode.Webview): string {
