@@ -80,15 +80,8 @@ export class AgentService {
         `The Agent system prompt must not exceed ${MAX_SYSTEM_PROMPT_WORDS} words, including the built-in prompt.`,
       );
     }
-    const dialogue = request.messages.filter(
-      (message) => message.role !== "system",
-    );
-    return selectAgentContext(
-      [
-        { role: "system", content: AGENT_SYSTEM_PROMPT },
-        ...userSystem,
-        ...compressToolResultMessages(dialogue),
-      ],
+    const selected = selectAgentContext(
+      compressToolResultMessages(request.messages),
       request.options,
       AGENT_SYSTEM_PROMPT,
       this.tools.definitions,
@@ -96,6 +89,7 @@ export class AgentService {
       reservedOutputTokens,
       contextPrefix,
     );
+    return [{ role: "system", content: AGENT_SYSTEM_PROMPT }, ...selected];
   }
 
   async run(
@@ -111,58 +105,28 @@ export class AgentService {
         Math.floor(request.maxIterations || AgentService.defaultMaxIterations),
       ),
     );
-    const conversation = request.messages.map((message) => ({
+    const messages = request.messages.map((message) => ({
       ...message,
       ...(message.tool_calls
         ? { tool_calls: message.tool_calls.map((call) => ({ ...call })) }
         : {}),
     }));
-    const systemMessages: AgentMessage[] = [
-      { role: "system", content: AGENT_SYSTEM_PROMPT },
-    ];
-    const userSystem = conversation.filter(
-      (message) => message.role === "system",
-    );
-    const systemWordCount = [
-      AGENT_SYSTEM_PROMPT,
-      ...userSystem.map((message) => message.content),
-    ]
-      .join(" ")
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean).length;
-    if (systemWordCount > MAX_SYSTEM_PROMPT_WORDS) {
-      throw new Error(
-        `The Agent system prompt must not exceed ${MAX_SYSTEM_PROMPT_WORDS} words, including the built-in prompt.`,
-      );
-    }
-    const dialogue = conversation.filter(
-      (message) => message.role !== "system",
-    );
-    const messages = [...systemMessages, ...userSystem, ...dialogue];
     const seenCalls = new Set<string>();
 
     for (let iteration = 1; iteration <= maxIterations; iteration += 1) {
       this.throwIfCancelled(signal);
-      const contextMessages = selectAgentContext(
-        messages,
-        request.options,
-        AGENT_SYSTEM_PROMPT,
-        this.tools.definitions,
+      const contextMessages = this.validateContext(
+        { ...request, messages },
         runOptions.excludePriorToolHistory,
-        runOptions.reservedOutputTokens,
         runOptions.contextPrefix,
+        runOptions.reservedOutputTokens,
       );
-      const compressedMessages = compressToolResultMessages(contextMessages);
       const resolvedMessages = runOptions.resolveMessage
-        ? await Promise.all(compressedMessages.map(runOptions.resolveMessage))
-        : compressedMessages;
+        ? await Promise.all(contextMessages.map(runOptions.resolveMessage))
+        : contextMessages;
       const payload = {
         model: request.model,
-        messages: [
-          { role: "system" as const, content: AGENT_SYSTEM_PROMPT },
-          ...resolvedMessages,
-        ],
+        messages: resolvedMessages,
         stream: true as const,
         options: request.options,
         tools: this.tools.definitions,
@@ -181,8 +145,8 @@ export class AgentService {
       const calls = assistant.tool_calls ?? [];
       if (calls.length === 0) {
         messages.push(assistant);
-        callbacks.onHistory(this.removeInternalPrompt(messages));
-        return { messages: this.removeInternalPrompt(messages) };
+        callbacks.onHistory(this.getDialogue(messages));
+        return { messages: this.getDialogue(messages) };
       }
       if (iteration === maxIterations) {
         throw new Error(
@@ -211,7 +175,7 @@ export class AgentService {
         seenCalls.add(signature);
       }
       messages.push(assistant);
-      callbacks.onHistory(this.removeInternalPrompt(messages));
+      callbacks.onHistory(this.getDialogue(messages));
 
       for (const call of calls) {
         this.throwIfCancelled(signal);
@@ -253,13 +217,13 @@ export class AgentService {
           name: call.function.name,
           content,
         });
-        callbacks.onHistory(this.removeInternalPrompt(messages));
+        callbacks.onHistory(this.getDialogue(messages));
       }
     }
     throw new Error(`Agent exceeded ${maxIterations} iterations.`);
   }
 
-  private removeInternalPrompt(messages: AgentMessage[]): AgentMessage[] {
+  private getDialogue(messages: AgentMessage[]): AgentMessage[] {
     return messages.filter((message) => message.role !== "system");
   }
 

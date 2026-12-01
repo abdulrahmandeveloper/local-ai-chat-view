@@ -18,39 +18,54 @@ export function selectChatContext(
   reservedOutputTokens?: number,
 ): ConversationMessage[] {
   const budget = availableContextTokens(options, reservedOutputTokens);
+
   const systemMessages = messages.filter(
     (message) => message.role === "system",
   );
+
   const dialogue = messages.filter((message) => message.role !== "system");
+
   const summaryMessages = dialogue.filter(isChatSummary);
   const history = dialogue.filter((message) => !isChatSummary(message));
+
   let latestUserIndex = -1;
+
   for (let index = 0; index < history.length; index += 1) {
     if (history[index].role === "user") {
       latestUserIndex = index;
     }
   }
+
   if (latestUserIndex < 0) {
     throw new Error("The request must include a current user message.");
   }
+
   const fixed =
-    estimatedTokens(systemMessages) + estimatedTokens(summaryMessages);
+    estimateMessagesTokens(systemMessages) +
+    estimateMessagesTokens(summaryMessages);
+
   const selected = [history[latestUserIndex]];
-  let used = fixed + estimatedTokens(selected);
+
+  let used = fixed + estimateMessagesTokens(selected);
+
   if (used > budget) {
     throw contextOverflowError(
       "The system instructions and latest message exceed the available model context.",
     );
   }
+
   for (let index = latestUserIndex - 1; index >= 0; index -= 1) {
     const candidate = history[index];
-    const tokens = estimatedTokens(candidate);
+    const tokens = estimateMessagesTokens([candidate]);
+
     if (used + tokens > budget) {
       break;
     }
+
     selected.unshift(candidate);
     used += tokens;
   }
+
   return [...systemMessages, ...summaryMessages, ...selected];
 }
 
@@ -68,9 +83,11 @@ export function selectAgentContext(
     (message) => message.role === "system",
   );
   const fixedSystemTokens =
-    estimatedTokens(systemMessages) +
-    estimatedTokens([{ role: "system", content: builtInSystemPrompt }]) +
-    estimatedTokens(tools);
+    estimateMessagesTokens(systemMessages) +
+    (builtInSystemPrompt
+      ? estimateMessagesTokens([{ role: "system", content: builtInSystemPrompt }])
+      : 0) +
+    (tools.length > 0 ? estimatedTokens(tools) : 0);
   const dialogue = messages.filter((message) => message.role !== "system");
   const turns = splitAgentTurns(dialogue);
   const latestTurn = turns.at(-1);
@@ -92,12 +109,12 @@ export function selectAgentContext(
       "The latest Agent turn contains an incomplete tool-call sequence.",
     );
   }
-  const prefixTokens = estimatedTokens(contextPrefix);
+  const prefixTokens = estimateMessagesTokens(contextPrefix);
   const selected: AgentMessage[] = [];
   let used = fixedSystemTokens + prefixTokens;
   for (let index = usableTurns.length - 1; index >= 0; index -= 1) {
     const turn = usableTurns[index];
-    const tokens = estimatedTokens(turn);
+    const tokens = estimateMessagesTokens(turn);
     if (used + tokens > budget) {
       if (index === usableTurns.length - 1) {
         throw contextOverflowError(
@@ -218,7 +235,7 @@ function estimateContextAllocation(
     }
   }
   if (builtInSystemPrompt) {
-    systemTokens += estimatedTokens([
+    systemTokens += estimateMessagesTokens([
       { role: "system", content: builtInSystemPrompt },
     ]);
   }
@@ -270,6 +287,16 @@ function estimateMessage(message: ConversationMessage | AgentMessage): {
     contentTokens: estimatedTokens(withoutAttachments),
     attachments: estimateAttachmentTokens(attachments),
   };
+}
+
+function estimateMessagesTokens(
+  messages: Array<ConversationMessage | AgentMessage>,
+): number {
+  return messages.reduce((total, message) => {
+    const { contentTokens, attachments } = estimateMessage(message);
+
+    return total + contentTokens + attachments;
+  }, 0);
 }
 
 function estimateAttachmentTokens(attachments: unknown[]): number {
