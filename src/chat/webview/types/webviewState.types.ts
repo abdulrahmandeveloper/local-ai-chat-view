@@ -1,3 +1,4 @@
+import type { ContextMemory } from "../../shared/types/context.types";
 import type { AttachmentReference, ModelCapabilities } from "../../../attachments/types/attachment.types";
 import type { ChatStatus } from "../../shared/protocol/types/snapshot.types";
 import type { InspectorSnapshot } from "../../shared/types/inspector.types";
@@ -25,6 +26,8 @@ export interface ChatViewState extends ChatPreferences {
   currentSessionId: string;
   sessionReadOnly: boolean;
   sessionStorage: SessionStorageInfo;
+  contextMemory?: ContextMemory;
+  workspaceUri?: string;
   activeRequestId: string | null;
   activeMode: ChatMode;
   activeApproval: PendingToolApproval | null;

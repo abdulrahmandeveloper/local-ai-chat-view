@@ -45,6 +45,8 @@ export function restoreWebviewState(snapshot: WebviewStateSnapshot): ChatViewSta
     currentSessionId: snapshot.currentSessionId,
     sessionReadOnly: snapshot.sessionReadOnly,
     sessionStorage: snapshot.sessionStorage,
+    contextMemory: snapshot.contextMemory,
+    workspaceUri: snapshot.workspaceUri,
     activeRequestId: execution?.active ? execution.requestId : null,
     activeMode: execution?.mode ?? snapshot.preferences.mode,
     activeApproval: snapshot.pendingApproval ?? null,
