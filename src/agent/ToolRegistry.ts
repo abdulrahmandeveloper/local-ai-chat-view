@@ -1,9 +1,6 @@
 import { randomUUID } from "node:crypto";
-import {
-  AgentToolStatus,
-  OllamaToolDefinition,
-  ToolCall,
-} from "../chat/types";
+import type { OllamaToolDefinition } from "../integrations/ollama/types/payload.types";
+import type { AgentToolStatus, ToolCall } from "./types/agent.types";
 import {
   PreparedWorkspaceChange,
   WorkspaceOperation,

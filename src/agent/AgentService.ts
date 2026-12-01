@@ -1,11 +1,10 @@
-import {
-  AgentMessage,
-  AgentPayload,
-  AgentToolStatus,
+import { DEFAULT_AGENT_MAX_ITERATIONS } from "./constants/iterations.constants";
+import type { AgentPayload } from "../chat/shared/protocol/types/request.types";
+import type {
   OllamaAgentMessage,
   OllamaAgentPayload,
-  ToolCall,
-} from "../chat/types";
+} from "../integrations/ollama/types/payload.types";
+import type { AgentMessage, AgentToolStatus, ToolCall } from "./types/agent.types";
 import { OllamaInferenceStats, OllamaService } from "../service/ollama-service";
 import { ApprovalHandler, ToolRegistry } from "./ToolRegistry";
 import {
@@ -46,7 +45,6 @@ const AGENT_SYSTEM_PROMPT =
 const MAX_SYSTEM_PROMPT_WORDS = 150;
 
 export class AgentService {
-  static readonly defaultMaxIterations = 8;
   static readonly builtInSystemPrompt = AGENT_SYSTEM_PROMPT;
 
   constructor(
@@ -102,7 +100,7 @@ export class AgentService {
       1,
       Math.min(
         16,
-        Math.floor(request.maxIterations || AgentService.defaultMaxIterations),
+        Math.floor(request.maxIterations || DEFAULT_AGENT_MAX_ITERATIONS),
       ),
     );
     const messages = request.messages.map((message) => ({

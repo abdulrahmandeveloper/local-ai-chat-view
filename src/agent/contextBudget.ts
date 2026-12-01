@@ -1,10 +1,8 @@
-import {
-  AgentMessage,
-  ContextAllocation,
-  ConversationMessage,
-  InferenceOptions,
-  OllamaToolDefinition,
-} from "../chat/types";
+import type { ContextAllocation } from "../chat/shared/types/context.types";
+import type { ConversationMessage } from "../chat/shared/types/message.types";
+import type { InferenceOptions } from "../chat/shared/types/preferences.types";
+import type { OllamaToolDefinition } from "../integrations/ollama/types/payload.types";
+import type { AgentMessage } from "./types/agent.types";
 
 const bytesPerEstimatedToken = 2;
 const defaultOutputReserve = 512;

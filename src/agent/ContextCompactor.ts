@@ -1,9 +1,7 @@
-import {
-  AgentMessage,
-  ContextSummary,
-  ConversationMessage,
-  InferenceOptions,
-} from "../chat/types";
+import type { ContextSummary } from "../chat/shared/types/context.types";
+import type { ConversationMessage } from "../chat/shared/types/message.types";
+import type { InferenceOptions } from "../chat/shared/types/preferences.types";
+import type { AgentMessage } from "./types/agent.types";
 import { estimateTokens } from "./contextBudget";
 import { OllamaService } from "../service/ollama-service";
 
