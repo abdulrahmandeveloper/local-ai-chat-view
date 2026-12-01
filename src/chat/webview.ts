@@ -2,28 +2,31 @@ declare function acquireVsCodeApi(): {
   postMessage(message: unknown): void;
 };
 
-import {
-  ActiveExecutionSnapshot,
-  AgentMessage,
+import type { AgentMessage, PendingToolApproval } from "../agent/types/agent.types";
+import type { AttachmentReference, ModelCapabilities } from "../attachments/types/attachment.types";
+import type { ChatPayload } from "../integrations/ollama/types/payload.types";
+import type {
   AgentPayload,
-  AttachmentReference,
   ChatRequestPayload,
-  ChatPayload,
-  ChatPreferences,
-  ChatSessionSummary,
+  WebviewRequest,
+} from "./shared/protocol/types/request.types";
+import type { ExtensionResponse } from "./shared/protocol/types/response.types";
+import type {
+  ActiveExecutionSnapshot,
   ChatStatus,
-  ContextMemory,
-  ConversationMessage,
-  ExtensionResponse,
-  InferenceMetrics,
-  InspectorSnapshot,
-  ModelCapabilities,
-  PendingToolApproval,
+  WebviewStateSnapshot,
+} from "./shared/protocol/types/snapshot.types";
+import type { ContextMemory } from "./shared/types/context.types";
+import type { InferenceMetrics, InspectorSnapshot } from "./shared/types/inspector.types";
+import type { ConversationMessage } from "./shared/types/message.types";
+import type { ChatPreferences } from "./shared/types/preferences.types";
+import type {
+  ChatSessionSummary,
   SessionStorageInfo,
   SessionStorageOperationState,
-  WebviewRequest,
-  WebviewStateSnapshot,
-} from "./types";
+} from "./shared/types/session.types";
+import { DEFAULT_CHAT_PREFERENCES } from "./shared/constants/preferences.constants";
+import type { ChatMode, ChatViewState, MentionOption, ModelInfo } from "./webview/types/webviewState.types";
 import { createIcon } from "./icons";
 import { renderMarkdown } from "./markdown";
 import {
@@ -36,40 +39,15 @@ import {
   updateSessionStoragePath,
 } from "./sessionStorageDraft";
 
-type ChatMode = "chat" | "agent";
-
-interface ModelInfo {
-  name: string;
-  size: number;
-  modifiedAt: string;
-}
-
-interface ChatViewState extends ChatPreferences {
-  chatConversation: ConversationMessage[];
-  agentConversation: AgentMessage[];
-}
-
-interface MentionOption {
-  label: string;
-  description: string;
-  action:
-    | {
-        type: "workspace";
-        candidate: { path: string; kind: "file" | "folder" };
-      }
-    | { type: "editor" }
-    | { type: "selection" };
-}
-
 const vscode = acquireVsCodeApi();
 let state: ChatViewState = {
-  mode: "chat",
+  mode: DEFAULT_CHAT_PREFERENCES.mode,
   chatConversation: [],
   agentConversation: [],
-  systemPrompt: "",
-  numCtx: 4096,
-  historyEnabled: true,
-  maxIterations: 8,
+  systemPrompt: DEFAULT_CHAT_PREFERENCES.systemPrompt,
+  numCtx: DEFAULT_CHAT_PREFERENCES.numCtx,
+  historyEnabled: DEFAULT_CHAT_PREFERENCES.historyEnabled,
+  maxIterations: DEFAULT_CHAT_PREFERENCES.maxIterations,
 };
 let status: ChatStatus = "connecting";
 let models: ModelInfo[] = [];
@@ -248,9 +226,15 @@ maxOutput.value =
   state.numPredict === undefined ? "" : String(state.numPredict);
 maxIterations.value = String(state.maxIterations);
 autoCompactContext.checked = state.autoCompactContext !== false;
-compactionThreshold.value = String(state.contextCompactionThreshold ?? 85);
-reservedOutputTokens.value = String(state.reservedOutputTokens ?? 512);
-summaryTokenBudget.value = String(state.summaryTokenBudget ?? 256);
+compactionThreshold.value = String(
+  state.contextCompactionThreshold ?? DEFAULT_CHAT_PREFERENCES.contextCompactionThreshold,
+);
+reservedOutputTokens.value = String(
+  state.reservedOutputTokens ?? DEFAULT_CHAT_PREFERENCES.reservedOutputTokens,
+);
+summaryTokenBudget.value = String(
+  state.summaryTokenBudget ?? DEFAULT_CHAT_PREFERENCES.summaryTokenBudget,
+);
 reasoningEffort.value = state.reasoningEffort ?? "";
 systemPrompt.value = state.systemPrompt;
 historyEnabled.checked = state.historyEnabled;
@@ -355,9 +339,12 @@ function saveState(): void {
       ? {}
       : { reasoningEffort: state.reasoningEffort }),
     autoCompactContext: state.autoCompactContext !== false,
-    contextCompactionThreshold: state.contextCompactionThreshold ?? 85,
-    reservedOutputTokens: state.reservedOutputTokens ?? 512,
-    summaryTokenBudget: state.summaryTokenBudget ?? 256,
+    contextCompactionThreshold:
+      state.contextCompactionThreshold ?? DEFAULT_CHAT_PREFERENCES.contextCompactionThreshold,
+    reservedOutputTokens:
+      state.reservedOutputTokens ?? DEFAULT_CHAT_PREFERENCES.reservedOutputTokens,
+    summaryTokenBudget:
+      state.summaryTokenBudget ?? DEFAULT_CHAT_PREFERENCES.summaryTokenBudget,
     historyEnabled: state.historyEnabled,
     maxIterations: state.maxIterations,
   };

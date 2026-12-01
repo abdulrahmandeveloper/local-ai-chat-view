@@ -13,20 +13,21 @@ import {
 } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
-import {
-  AttachmentReference,
-  AgentMessage,
-  ChatPreferences,
-  ChatSessionSummary,
+import type { AgentMessage } from "../agent/types/agent.types";
+import type { AttachmentReference } from "../attachments/types/attachment.types";
+import type {
   ContextAllocation,
   ContextMemory,
   ContextSummary,
-  ConversationMessage,
+} from "./shared/types/context.types";
+import type {
   InferenceMetrics,
   InspectorEvent,
   InspectorSnapshot,
-  PersistedSession,
-} from "./types";
+} from "./shared/types/inspector.types";
+import type { ConversationMessage } from "./shared/types/message.types";
+import type { ChatPreferences } from "./shared/types/preferences.types";
+import type { ChatSessionSummary, PersistedSession } from "./shared/types/session.types";
 import { AttachmentStore } from "../attachments/AttachmentStore";
 
 interface SessionIndex {
