@@ -43,7 +43,7 @@ async function main() {
 		],
 	});
 	const webviewCtx = await esbuild.context({
-		entryPoints: ['src/chat/webview.ts'],
+		entryPoints: ['src/chat/webview/index.ts'],
 		bundle: true,
 		format: 'iife',
 		minify: production,
