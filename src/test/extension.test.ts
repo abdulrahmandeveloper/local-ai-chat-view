@@ -241,6 +241,193 @@ suite("Extension Test Suite", function () {
     }
   });
 
+  test("in-memory sessions preserve conversations when switching", async () => {
+    const originalFetch = globalThis.fetch;
+    let chatCalls = 0;
+    let activeStreamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let activeRequestAborted = false;
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/tags")) {
+        return new Response(
+          JSON.stringify({
+            models: [{
+              name: "test-model",
+              model: "test-model",
+              size: 1200,
+              modified_at: "now",
+            }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/ps")) {
+        return new Response(JSON.stringify({ models: [] }), { status: 200 });
+      }
+      chatCalls += 1;
+      if (chatCalls === 3) {
+        init?.signal?.addEventListener(
+          "abort",
+          () => {
+            activeRequestAborted = true;
+            activeStreamController?.error(new DOMException("Aborted", "AbortError"));
+          },
+          { once: true },
+        );
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              activeStreamController = controller;
+              controller.enqueue(
+                new TextEncoder().encode(
+                  '{"message":{"role":"assistant","content":"still running"},"done":false}\n',
+                ),
+              );
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/x-ndjson" } },
+        );
+      }
+      return ollamaStream({
+        message: { role: "assistant", content: `Reply ${chatCalls}` },
+        done: true,
+      });
+    };
+
+    const provider = new ChatViewProvider(
+      vscode.Uri.file(path.resolve(__dirname, "../..")),
+    );
+    const view = createMockView();
+    type SessionState = {
+      currentSessionId: string;
+      sessions: Array<{ id: string; title: string }>;
+      chatConversation: Array<{ role: string; content: string }>;
+      activeExecution?: { active: boolean };
+    };
+    const latestState = (): SessionState | undefined => {
+      const message = [...view.messages].reverse().find((item) =>
+        isMessageType(item, "stateSync"),
+      ) as { state?: SessionState } | undefined;
+      return message?.state;
+    };
+    try {
+      provider.resolveWebviewView(view.view);
+      view.send({ type: "webviewReady" });
+      await waitFor(
+        () => latestState()?.sessions.length === 1,
+        "The initial session was not listed.",
+      );
+      const firstSessionId = latestState()?.currentSessionId;
+      assert.ok(firstSessionId);
+
+      const runChat = async (requestId: string, text: string, reply: string) => {
+        const payload: ChatPayload = {
+          model: "test-model",
+          messages: [{ role: "user", content: text }],
+          stream: true,
+          options: { num_ctx: 4096 },
+        };
+        view.send({ type: "chat", requestId, payload });
+        await waitFor(
+          () =>
+            view.messages.some(
+              (message) =>
+                isMessageType(message, "chatDone") &&
+                (message as { requestId?: string }).requestId === requestId,
+            ),
+          `Chat request ${requestId} did not finish.`,
+        );
+        await waitFor(
+          () =>
+            latestState()?.chatConversation.some(
+              (message) => message.content === reply,
+            ) === true,
+          `The response for ${requestId} was not saved to its session.`,
+        );
+      };
+
+      await runChat("session-chat-1", "First saved conversation", "Reply 1");
+      view.send({ type: "newConversation" });
+      await waitFor(
+        () =>
+          latestState()?.sessions.length === 2 &&
+          latestState()?.currentSessionId !== firstSessionId &&
+          latestState()?.chatConversation.length === 0,
+        "Starting a new conversation did not preserve the previous session.",
+      );
+      const secondSessionId = latestState()?.currentSessionId;
+      assert.ok(secondSessionId);
+      await runChat("session-chat-2", "Second conversation", "Reply 2");
+
+      view.send({ type: "switchSession", sessionId: firstSessionId });
+      await waitFor(
+        () =>
+          latestState()?.currentSessionId === firstSessionId &&
+          latestState()?.chatConversation.some(
+            (message) => message.content === "Reply 1",
+          ) === true,
+        "Switching back did not restore the first conversation.",
+      );
+      assert.strictEqual(
+        latestState()?.sessions.find((session) => session.id === firstSessionId)?.title,
+        "First saved conversation",
+      );
+
+      view.send({ type: "switchSession", sessionId: secondSessionId });
+      await waitFor(
+        () =>
+          latestState()?.currentSessionId === secondSessionId &&
+          latestState()?.chatConversation.some(
+            (message) => message.content === "Reply 2",
+          ) === true,
+        "Switching forward did not restore the second conversation.",
+      );
+      assert.strictEqual(chatCalls, 2);
+
+      view.send({
+        type: "chat",
+        requestId: "session-chat-active",
+        payload: {
+          model: "test-model",
+          messages: [{ role: "user", content: "Keep running" }],
+          stream: true,
+          options: { num_ctx: 4096 },
+        },
+      });
+      await waitFor(
+        () =>
+          view.messages.some(
+            (message) =>
+              isMessageType(message, "chatChunk") &&
+              (message as { requestId?: string }).requestId === "session-chat-active",
+          ),
+        "The active session request did not begin streaming.",
+      );
+      view.send({ type: "switchSession", sessionId: firstSessionId });
+      await waitFor(
+        () =>
+          latestState()?.currentSessionId === secondSessionId &&
+          latestState()?.activeExecution?.active === true,
+        "Attempting to switch sessions changed the active conversation.",
+      );
+      assert.strictEqual(activeRequestAborted, false);
+      view.send({ type: "cancel", requestId: "session-chat-active" });
+      await waitFor(
+        () =>
+          view.messages.some(
+            (message) =>
+              isMessageType(message, "chatCancelled") &&
+              (message as { requestId?: string }).requestId === "session-chat-active",
+          ),
+        "The active session request could not be stopped.",
+      );
+      assert.strictEqual(activeRequestAborted, true);
+    } finally {
+      provider.dispose();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   test("chat streaming survives sidebar disposal, restores state, and deduplicates replay", async () => {
     const originalFetch = globalThis.fetch;
     let chatCalls = 0;

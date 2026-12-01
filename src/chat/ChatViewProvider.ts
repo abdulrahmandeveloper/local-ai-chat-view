@@ -17,6 +17,7 @@ import {
   AgentPayload,
   ChatPayload,
   ChatPreferences,
+  ChatSessionSummary,
   ChatStatus,
   ConversationMessage,
   ExtensionResponse,
@@ -61,6 +62,14 @@ interface PendingApproval {
   abortHandler: () => void;
 }
 
+interface ChatSession extends ChatSessionSummary {
+  chatConversation: ConversationMessage[];
+  agentConversation: AgentMessage[];
+  latestExecution?: ActiveRequest;
+}
+
+const maxSessionCount = 10;
+
 export class ChatViewProvider implements vscode.WebviewViewProvider {
   static readonly viewType = "local-ai-chat-view.chatView";
   private readonly ollamaService = new OllamaService();
@@ -78,15 +87,42 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   };
   private models: OllamaModel[] = [];
   private status: ChatStatus = "connecting";
-  private chatConversation: ConversationMessage[] = [];
-  private agentConversation: AgentMessage[] = [];
-  private latestExecution?: ActiveRequest;
+  private readonly sessions = new Map<string, ChatSession>();
+  private currentSession: ChatSession;
+  private readonly requestsDrainedWaiters = new Set<() => void>();
   private pollingTimer?: ReturnType<typeof setInterval>;
   private pollController?: AbortController;
   private modelRefreshController?: AbortController;
   private disposed = false;
 
-  constructor(private readonly extensionUri: vscode.Uri) {}
+  constructor(private readonly extensionUri: vscode.Uri) {
+    this.currentSession = this.createSession();
+    this.sessions.set(this.currentSession.id, this.currentSession);
+  }
+
+  private get chatConversation(): ConversationMessage[] {
+    return this.currentSession.chatConversation;
+  }
+
+  private set chatConversation(messages: ConversationMessage[]) {
+    this.currentSession.chatConversation = messages;
+  }
+
+  private get agentConversation(): AgentMessage[] {
+    return this.currentSession.agentConversation;
+  }
+
+  private set agentConversation(messages: AgentMessage[]) {
+    this.currentSession.agentConversation = messages;
+  }
+
+  private get latestExecution(): ActiveRequest | undefined {
+    return this.currentSession.latestExecution;
+  }
+
+  private set latestExecution(active: ActiveRequest | undefined) {
+    this.currentSession.latestExecution = active;
+  }
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
     this.currentView = webviewView;
@@ -146,9 +182,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     } else if (request.type === "approveTool") {
       this.resolveApproval(request.approvalId, request.approved, webviewView);
     } else if (request.type === "newConversation") {
-      this.cancelRequests();
-      this.chatConversation = [];
-      this.agentConversation = [];
+      if (this.activeRequests.size > 0) {
+        this.cancelRequests();
+        await this.waitForActiveRequests();
+      }
+      if (this.currentView !== webviewView) {return;}
+      if (this.hasCurrentConversation()) {this.startNewSession();}
+      await this.postState(webviewView);
+    } else if (request.type === "switchSession") {
+      if (this.activeRequests.size > 0) {
+        await this.postState(webviewView);
+        return;
+      }
+      const session = this.sessions.get(request.sessionId);
+      if (!session) {
+        await this.postState(webviewView);
+        return;
+      }
+      this.currentSession = session;
+      this.touchCurrentSession();
       await this.postState(webviewView);
     } else if (request.type === "chat") {
       await this.generateChat(webviewView, request.requestId, request.payload);
@@ -219,6 +271,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.preferences = { ...this.preferences, mode: "chat", selectedModel: payload.model };
     active.modelSizeBytes = this.models.find((model) => model.name === payload.model)?.size;
     this.addLatestUserMessage(payload.messages);
+    await this.postSessions(view);
     this.status = "generating";
     active.phase = "processing-request";
     active.inspector.request = { mode: "chat", payload };
@@ -275,6 +328,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.preferences = { ...this.preferences, mode: "agent", selectedModel: payload.model };
     active.modelSizeBytes = this.models.find((model) => model.name === payload.model)?.size;
     this.addLatestUserMessage(payload.messages);
+    await this.postSessions(view);
     active.conversationPrefix = this.agentConversation.slice(0, -1);
     this.status = "generating";
     this.startModelPolling();
@@ -512,6 +566,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.pollController = undefined;
       this.modelRefreshController?.abort();
       this.modelRefreshController = undefined;
+      for (const resolve of this.requestsDrainedWaiters) {resolve();}
+      this.requestsDrainedWaiters.clear();
     }
   }
 
@@ -663,6 +719,73 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.chatConversation.push({ role: "user", content: lastUser.content });
     }
     this.trimConversations();
+    this.touchCurrentSession(lastUser.content);
+  }
+
+  private createSession(): ChatSession {
+    const now = Date.now();
+    return {
+      id: randomBytes(16).toString("hex"),
+      title: "New conversation",
+      createdAt: now,
+      updatedAt: now,
+      chatConversation: [],
+      agentConversation: [],
+    };
+  }
+
+  private hasCurrentConversation(): boolean {
+    return (
+      this.chatConversation.length > 0 ||
+      this.agentConversation.length > 0 ||
+      this.latestExecution !== undefined
+    );
+  }
+
+  private startNewSession(): void {
+    const session = this.createSession();
+    this.sessions.set(session.id, session);
+    this.currentSession = session;
+    while (this.sessions.size > maxSessionCount) {
+      const oldest = [...this.sessions.values()]
+        .sort((left, right) => left.updatedAt - right.updatedAt)
+        .find((candidate) => candidate.id !== this.currentSession.id);
+      if (!oldest) {break;}
+      this.sessions.delete(oldest.id);
+    }
+  }
+
+  private touchCurrentSession(userText?: string): void {
+    const session = this.currentSession;
+    const title = userText?.trim().replace(/\s+/g, " ").slice(0, 64);
+    if (session.title === "New conversation" && title) {
+      session.title = title;
+    }
+    session.updatedAt = Date.now();
+  }
+
+  private sessionSummaries(): ChatSessionSummary[] {
+    return [...this.sessions.values()]
+      .sort((left, right) => right.updatedAt - left.updatedAt)
+      .map(({ id, title, createdAt, updatedAt }) => ({
+        id,
+        title,
+        createdAt,
+        updatedAt,
+      }));
+  }
+
+  private async postSessions(view: vscode.WebviewView): Promise<void> {
+    await this.post(view, {
+      type: "sessions",
+      sessions: this.sessionSummaries(),
+      currentSessionId: this.currentSession.id,
+    });
+  }
+
+  private waitForActiveRequests(): Promise<void> {
+    if (this.activeRequests.size === 0) {return Promise.resolve();}
+    return new Promise((resolve) => this.requestsDrainedWaiters.add(resolve));
   }
 
   private trimConversations(): void {
@@ -908,6 +1031,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         size: model.size,
         modifiedAt: model.modified_at,
       })),
+      sessions: this.sessionSummaries(),
+      currentSessionId: this.currentSession.id,
       status: this.status,
       chatConversation: this.chatConversation,
       agentConversation: this.agentConversation,
@@ -986,6 +1111,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
     if (message.type === "getModels" || message.type === "newConversation") {
       return { type: message.type };
+    }
+    if (message.type === "switchSession" && this.validId(message.sessionId)) {
+      return { type: "switchSession", sessionId: message.sessionId };
     }
     if (message.type === "cancel" && this.validId(message.requestId)) {
       return { type: "cancel", requestId: message.requestId };

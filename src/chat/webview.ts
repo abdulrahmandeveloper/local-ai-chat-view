@@ -8,6 +8,7 @@ import {
   AgentPayload,
   ChatPayload,
   ChatPreferences,
+  ChatSessionSummary,
   ChatStatus,
   ConversationMessage,
   ExtensionResponse,
@@ -17,6 +18,8 @@ import {
   WebviewRequest,
   WebviewStateSnapshot,
 } from "./types";
+import { createIcon } from "./icons";
+import { renderMarkdown } from "./markdown";
 
 type ChatMode = "chat" | "agent";
 
@@ -46,12 +49,17 @@ let models: ModelInfo[] = [];
 let activeRequestId: string | null = null;
 let activeMode: ChatMode = state.mode;
 let activeAssistantItem: HTMLLIElement | null = null;
+let latestUserItem: HTMLLIElement | null = null;
+let latestAssistantItem: HTMLLIElement | null = null;
+let latestAssistantCopyButton: HTMLButtonElement | null = null;
 let activeApproval: PendingToolApproval | null = null;
 let streamedContent = "";
 let streamedThinking = "";
 let activeInspector: InspectorSnapshot | undefined;
 let activeInspectorRequestId: string | null = null;
-let streamRenderPending = false;
+let streamRenderFrame: number | null = null;
+let sessions: ChatSessionSummary[] = [];
+let currentSessionId = "";
 
 const chatForm = requiredElement<HTMLFormElement>("chat-form");
 const messageInput = requiredElement<HTMLTextAreaElement>("message-input");
@@ -59,15 +67,30 @@ const messageList = requiredElement<HTMLOListElement>("messages");
 const modelSelect = requiredElement<HTMLSelectElement>("model-select");
 const modeSelect = requiredElement<HTMLSelectElement>("mode-select");
 const sendButton = requiredElement<HTMLButtonElement>("send-button");
-const stopButton = requiredElement<HTMLButtonElement>("stop-button");
+const sendButtonIcon = requiredSvgElement("send-button-icon");
 const refreshButton = requiredElement<HTMLButtonElement>("refresh-button");
+const modelMenu = requiredElement<HTMLDetailsElement>("model-menu");
 const newConversationButton =
   requiredElement<HTMLButtonElement>("new-conversation-button");
+const sessionsToggle = requiredElement<HTMLButtonElement>("sessions-toggle");
+const sessionsPanel = requiredElement<HTMLDetailsElement>("sessions-panel");
+const sessionsClose = requiredElement<HTMLButtonElement>("sessions-close");
+const sessionNewButton =
+  requiredElement<HTMLButtonElement>("session-new-button");
+const sessionList = requiredElement<HTMLUListElement>("session-list");
+const settingsToggle = requiredElement<HTMLButtonElement>("settings-toggle");
+const inspectorToggle = requiredElement<HTMLButtonElement>("inspector-toggle");
+const settingsPanel = requiredElement<HTMLDetailsElement>("settings-panel");
+const inspectorPanel = requiredElement<HTMLDetailsElement>("inspector");
+const settingsClose = requiredElement<HTMLButtonElement>("settings-close");
+const inspectorClose = requiredElement<HTMLButtonElement>("inspector-close");
 const connectionStatus =
   requiredElement<HTMLDivElement>("connection-status");
+const executionStatus =
+  requiredElement<HTMLLIElement>("execution-status");
 const executionState =
-  requiredElement<HTMLDivElement>("execution-state");
-const agentStatus = requiredElement<HTMLDivElement>("agent-status");
+  requiredElement<HTMLSpanElement>("execution-state");
+const agentStatus = requiredElement<HTMLSpanElement>("agent-status");
 const contextLength = requiredElement<HTMLInputElement>("context-length");
 const temperatureInput = requiredElement<HTMLInputElement>("temperature");
 const maxOutput = requiredElement<HTMLInputElement>("max-output");
@@ -85,7 +108,6 @@ const inspectorMetrics =
   requiredElement<HTMLPreElement>("inspector-metrics");
 const inspectorTimeline =
   requiredElement<HTMLPreElement>("inspector-timeline");
-const messageCount = requiredElement<HTMLSpanElement>("message-count");
 const approvalPanel = requiredElement<HTMLElement>("approval-panel");
 const approvalOperation =
   requiredElement<HTMLDivElement>("approval-operation");
@@ -137,6 +159,14 @@ function requiredElement<T extends HTMLElement>(id: string): T {
   return element as T;
 }
 
+function requiredSvgElement(id: string): SVGSVGElement {
+  const element = document.getElementById(id);
+  if (!(element instanceof SVGSVGElement)) {
+    throw new Error(`Missing required chat icon: ${id}`);
+  }
+  return element;
+}
+
 function saveState(): void {
   const preferences: ChatPreferences = {
     ...(state.selectedModel ? { selectedModel: state.selectedModel } : {}),
@@ -176,57 +206,190 @@ function setStatus(nextStatus: ChatStatus, message?: string): void {
 function updateControls(): void {
   const generating = activeRequestId !== null;
   const hasModel = models.some((model) => model.name === modelSelect.value);
-  const conversation =
-    modeSelect.value === "agent"
-      ? state.agentConversation
-      : state.chatConversation;
   modelSelect.disabled = generating;
   modeSelect.disabled = generating;
   refreshButton.disabled = generating;
-  stopButton.hidden = !generating;
-  stopButton.textContent =
-    activeMode === "agent" ? "Stop agent" : "Stop generation";
   iterationsSetting.hidden = modeSelect.value !== "agent";
-  sendButton.disabled =
-    generating ||
-    status !== "ready" ||
-    !hasModel ||
-    messageInput.value.trim().length === 0;
-  sendButton.textContent = generating
+  sendButton.disabled = generating
+    ? false
+    : status !== "ready" ||
+      !hasModel ||
+      messageInput.value.trim().length === 0;
+  const sendLabel = generating
     ? activeMode === "agent"
-      ? "Agent working..."
-      : "Generating..."
+      ? "Stop agent"
+      : "Stop generation"
     : modeSelect.value === "agent"
       ? "Run agent"
-      : "Send";
-  messageCount.textContent = `${conversation.length} messages`;
+      : "Send message";
+  const iconPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  iconPath.setAttribute(
+    "d",
+    generating ? "M7 7h10v10H7z" : "M12 19V5M5 12l7-7 7 7",
+  );
+  sendButtonIcon.replaceChildren(iconPath);
+  sendButton.classList.toggle("send-button--stop", generating);
+  sendButton.title = sendLabel;
+  sendButton.setAttribute("aria-label", sendLabel);
+  renderSessions();
+}
+
+function renderSessions(): void {
+  sessionList.replaceChildren();
+  for (const session of sessions) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "session-entry";
+    button.textContent = session.title;
+    button.title = `${session.title} · ${new Date(session.updatedAt).toLocaleString()}`;
+    button.disabled =
+      activeRequestId !== null ||
+      session.id === currentSessionId;
+    if (session.id === currentSessionId) {
+      button.classList.add("session-entry--current");
+      button.setAttribute("aria-current", "page");
+    }
+    button.addEventListener("click", () => {
+      if (activeRequestId) {return;}
+      vscode.postMessage({
+        type: "switchSession",
+        sessionId: session.id,
+      } satisfies WebviewRequest);
+      setAuxiliaryPanel(sessionsPanel, sessionsToggle, false);
+    });
+    item.append(button);
+    sessionList.append(item);
+  }
+}
+
+function requestNewSession(): void {
+  setAuxiliaryPanel(sessionsPanel, sessionsToggle, false);
+  vscode.postMessage({ type: "newConversation" } satisfies WebviewRequest);
+}
+
+function setAuxiliaryPanel(
+  panel: HTMLDetailsElement,
+  toggle: HTMLButtonElement,
+  open: boolean,
+): void {
+  panel.open = open;
+  toggle.setAttribute("aria-expanded", String(open));
+}
+
+function resizeMessageInput(): void {
+  messageInput.style.height = "auto";
+  const maxHeight = 140;
+  const nextHeight = Math.min(messageInput.scrollHeight, maxHeight);
+  messageInput.style.height = `${nextHeight}px`;
+  messageInput.style.overflowY =
+    messageInput.scrollHeight > maxHeight ? "auto" : "hidden";
 }
 
 function appendMessage(
-  role: "user" | "assistant" | "tool",
+  role: "user" | "assistant" | "tool" | "error",
   text: string,
   thinking = "",
   toolName?: string,
+  toolPath?: string,
 ): HTMLLIElement {
   const item = document.createElement("li");
   item.className = `message message--${role}`;
+  if (role === "user") {
+    latestUserItem = item;
+  }
+  if (role === "assistant") {
+    restoreLatestCopyButton();
+    item.dataset.rawMarkdown = text;
+    latestAssistantItem = item;
+    const modelName = state.selectedModel || modelSelect.value;
+    if (modelName) {
+      const modelLabel = document.createElement("div");
+      modelLabel.className = "message__model";
+      modelLabel.append(createIcon("sparkle"));
+      const modelText = document.createElement("span");
+      modelText.textContent = modelName;
+      modelLabel.append(modelText);
+      item.append(modelLabel);
+    }
+  }
   if (role === "assistant" && thinking) {appendThinking(item, thinking);}
   if (role === "tool") {
-    const title = document.createElement("strong");
-    title.textContent = `Tool result${toolName ? ` · ${toolName}` : ""}`;
-    item.append(title);
+    const details = document.createElement("details");
+    details.className = "tool-card";
+    const summary = document.createElement("summary");
+    const name = document.createElement("span");
+    name.className = "tool-card__name";
+    name.textContent = toolName || "Tool result";
+    const path = document.createElement("span");
+    path.className = "tool-card__path";
+    path.textContent = toolPath ?? "";
+    summary.append(name, path);
+    details.append(summary);
+    const content = document.createElement("div");
+    content.className = "tool-card__result message__content";
+    renderMarkdown(content, text, copyText);
+    details.append(content);
+    item.append(details);
+    messageList.append(item);
+    placeExecutionStatus();
+    scrollToLatest();
+    return item;
   }
-  const content = document.createElement("span");
+  const content = document.createElement("div");
   content.className = "message__content";
-  content.textContent = text;
+  if (role === "assistant") {
+    renderMarkdown(content, text, copyText);
+  } else {
+    content.textContent = text;
+  }
   item.append(content);
+  if (role === "assistant") {
+    const actions = document.createElement("div");
+    actions.className = "message__actions";
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "icon-button";
+    copy.append(createIcon("copy"));
+    copy.title = "Copy assistant response";
+    copy.setAttribute("aria-label", "Copy assistant response");
+    copy.disabled = !text;
+    copy.addEventListener("click", () =>
+      copyText(item.dataset.rawMarkdown ?? "", copy),
+    );
+    latestAssistantCopyButton = copy;
+    actions.append(copy);
+    item.append(actions);
+  }
   messageList.append(item);
+  placeExecutionStatus();
   scrollToLatest();
   return item;
 }
 
+async function copyText(text: string, button: HTMLButtonElement): Promise<void> {
+  const previousTitle = button.title;
+  const previousLabel = button.getAttribute("aria-label") ?? "Copy";
+  let success = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    success = true;
+  } catch {
+    success = false;
+  }
+  button.replaceChildren(createIcon(success ? "check" : "copy"));
+  button.title = success ? "Copied" : "Clipboard access is unavailable";
+  button.setAttribute("aria-label", success ? "Copied" : "Copy failed");
+  setTimeout(() => {
+    if (!button.isConnected) {return;}
+    button.replaceChildren(createIcon("copy"));
+    button.title = previousTitle;
+    button.setAttribute("aria-label", previousLabel);
+  }, 1600);
+}
+
 function appendThinking(item: HTMLLIElement, thinking: string): void {
-  let details = item.querySelector<HTMLDetailsElement>("details");
+  let details = item.querySelector<HTMLDetailsElement>(".message__reasoning");
   if (!details) {
     details = document.createElement("details");
     details.className = "message__reasoning";
@@ -235,7 +398,12 @@ function appendThinking(item: HTMLLIElement, thinking: string): void {
     const pre = document.createElement("pre");
     pre.className = "message__thinking";
     details.append(summary, pre);
-    item.prepend(details);
+    const modelLabel = item.querySelector(".message__model");
+    if (modelLabel) {
+      modelLabel.after(details);
+    } else {
+      item.prepend(details);
+    }
   }
   const pre = details.querySelector<HTMLPreElement>("pre");
   if (pre) {pre.textContent = thinking;}
@@ -248,23 +416,38 @@ function scrollToLatest(): void {
 }
 
 function scheduleStreamRender(): void {
-  if (streamRenderPending) {return;}
-  streamRenderPending = true;
-  requestAnimationFrame(() => {
-    streamRenderPending = false;
-    if (!activeAssistantItem) {
-      activeAssistantItem = appendMessage(
-        "assistant",
-        streamedContent,
-        streamedThinking,
-      );
-      return;
-    }
-    if (streamedThinking) {appendThinking(activeAssistantItem, streamedThinking);}
-    const content =
-      activeAssistantItem.querySelector<HTMLSpanElement>(".message__content");
-    if (content) {content.textContent = streamedContent;}
+  if (streamRenderFrame !== null) {return;}
+  streamRenderFrame = requestAnimationFrame(() => {
+    streamRenderFrame = null;
+    renderStreamedAssistant();
   });
+}
+
+function renderStreamedAssistant(): void {
+  if (!streamedContent && !streamedThinking) {return;}
+  if (!activeAssistantItem) {
+    activeAssistantItem = appendMessage(
+      "assistant",
+      streamedContent,
+      streamedThinking,
+    );
+    return;
+  }
+  activeAssistantItem.dataset.rawMarkdown = streamedContent;
+  if (streamedThinking) {appendThinking(activeAssistantItem, streamedThinking);}
+  const content =
+    activeAssistantItem.querySelector<HTMLDivElement>(".message__content");
+  if (content) {renderMarkdown(content, streamedContent, copyText);}
+  if (latestAssistantCopyButton) {
+    latestAssistantCopyButton.disabled = streamedContent.length === 0;
+  }
+}
+
+function cancelStreamRender(): void {
+  if (streamRenderFrame !== null) {
+    cancelAnimationFrame(streamRenderFrame);
+    streamRenderFrame = null;
+  }
 }
 
 function isExtensionResponse(value: unknown): value is ExtensionResponse {
@@ -272,6 +455,12 @@ function isExtensionResponse(value: unknown): value is ExtensionResponse {
   switch (value.type) {
     case "stateSync":
       return isWebviewStateSnapshot(value.state);
+    case "sessions":
+      return (
+        typeof value.currentSessionId === "string" &&
+        Array.isArray(value.sessions) &&
+        value.sessions.every(isSessionSummary)
+      );
     case "inspectorUpdate":
       return (
         typeof value.requestId === "string" &&
@@ -348,6 +537,16 @@ function isExtensionResponse(value: unknown): value is ExtensionResponse {
   }
 }
 
+function isSessionSummary(value: unknown): value is ChatSessionSummary {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.title === "string" &&
+    typeof value.createdAt === "number" &&
+    typeof value.updatedAt === "number"
+  );
+}
+
 function isInspectorSnapshot(value: unknown): value is InspectorSnapshot {
   return (
     isRecord(value) &&
@@ -361,6 +560,9 @@ function isWebviewStateSnapshot(value: unknown): value is WebviewStateSnapshot {
     isRecord(value) &&
     isRecord(value.preferences) &&
     (value.preferences.mode === "chat" || value.preferences.mode === "agent") &&
+    Array.isArray(value.sessions) &&
+    value.sessions.every(isSessionSummary) &&
+    typeof value.currentSessionId === "string" &&
     Array.isArray(value.models) &&
     Array.isArray(value.chatConversation) &&
     value.chatConversation.every(
@@ -413,8 +615,39 @@ function updateExecutionState(phase: InspectorSnapshot["phase"]): void {
     cancelled: "Cancelled",
     failed: "Failed",
   };
-  executionState.textContent = `Execution: ${labels[phase] ?? "Idle"}`;
-  executionState.hidden = false;
+  executionState.textContent = labels[phase] ?? "Idle";
+  executionState.dataset.phase = phase;
+  executionState.hidden = phase === "idle";
+  placeExecutionStatus();
+}
+
+function placeExecutionStatus(): void {
+  const assistantFollowsUser =
+    latestAssistantItem !== null &&
+    latestUserItem !== null &&
+    Boolean(
+      latestUserItem.compareDocumentPosition(latestAssistantItem) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  const anchor = assistantFollowsUser ? latestAssistantItem : latestUserItem;
+  const hasAnchor = anchor !== null && messageList.contains(anchor);
+  const isVisible = hasAnchor && !(executionState.hidden && agentStatus.hidden);
+  executionStatus.hidden = !isVisible;
+  if (anchor && messageList.contains(anchor) && anchor.nextSibling !== executionStatus) {
+    messageList.insertBefore(executionStatus, anchor.nextSibling);
+  }
+  if (isVisible && anchor === latestAssistantItem && latestAssistantCopyButton) {
+    executionStatus.append(latestAssistantCopyButton);
+  } else {
+    restoreLatestCopyButton();
+  }
+}
+
+function restoreLatestCopyButton(): void {
+  if (latestAssistantCopyButton?.parentElement !== executionStatus) {return;}
+  const actions =
+    latestAssistantItem?.querySelector<HTMLDivElement>(".message__actions");
+  actions?.append(latestAssistantCopyButton);
 }
 
 function renderInspector(
@@ -498,6 +731,9 @@ function renderApproval(approval: PendingToolApproval | undefined): void {
 }
 
 function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
+  cancelStreamRender();
+  sessions = snapshot.sessions;
+  currentSessionId = snapshot.currentSessionId;
   state = {
     ...snapshot.preferences,
     chatConversation: snapshot.chatConversation,
@@ -527,7 +763,11 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
     }
   }
 
+  restoreLatestCopyButton();
   messageList.replaceChildren();
+  latestUserItem = null;
+  latestAssistantItem = null;
+  latestAssistantCopyButton = null;
   for (const message of state.chatConversation) {
     if (message.role !== "system") {
       appendMessage(message.role, message.content, message.thinking);
@@ -564,6 +804,7 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
     updateExecutionState("idle");
   }
   agentStatus.hidden = !activeRequestId || activeMode !== "agent";
+  placeExecutionStatus();
   renderApproval(snapshot.pendingApproval);
   setStatus(snapshot.status);
   scrollToLatest();
@@ -575,6 +816,10 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
 
   if (data.type === "stateSync") {
     applyStateSnapshot(data.state);
+  } else if (data.type === "sessions") {
+    sessions = data.sessions;
+    currentSessionId = data.currentSessionId;
+    renderSessions();
   } else if (data.type === "inspectorUpdate") {
     if (data.requestId === activeInspectorRequestId) {
       renderInspector(data.inspector, true);
@@ -639,7 +884,7 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
     saveState();
   } else if (data.type === "chatError") {
     if (data.requestId !== activeRequestId) {return;}
-    appendMessage("assistant", `Error: ${data.message}`);
+    appendMessage("error", `Error: ${data.message}`);
     finishActiveRequest();
   } else if (data.type === "chatCancelled") {
     if (data.requestId !== activeRequestId) {return;}
@@ -651,6 +896,7 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
     agentStatus.textContent =
       `${data.status.operation}: ${data.status.toolName} · ${data.status.targetPath} · ` +
       `iteration ${data.status.iteration}`;
+    placeExecutionStatus();
   } else if (data.type === "toolApproval") {
     if (data.approval.requestId !== activeRequestId) {return;}
     renderApproval(data.approval);
@@ -664,9 +910,10 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
           : "rejected / no changes";
     appendMessage(
       "tool",
-      `${data.targetPath} · ${outcome}\n${data.result}`,
+      `${outcome}\n${data.result}`,
       "",
       data.toolName,
+      data.targetPath,
     );
   } else if (data.type === "requestInspector") {
     if (data.requestId !== activeRequestId) {return;}
@@ -677,6 +924,8 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
 });
 
 function finishActiveRequest(): void {
+  cancelStreamRender();
+  renderStreamedAssistant();
   activeRequestId = null;
   activeAssistantItem = null;
   activeApproval = null;
@@ -684,6 +933,7 @@ function finishActiveRequest(): void {
   streamedThinking = "";
   approvalPanel.hidden = true;
   agentStatus.hidden = true;
+  placeExecutionStatus();
   messageInput.focus();
 }
 
@@ -726,9 +976,12 @@ function submitApproval(approved: boolean): void {
   activeApproval = null;
 }
 
-messageInput.addEventListener("input", updateControls);
+messageInput.addEventListener("input", () => {
+  resizeMessageInput();
+  updateControls();
+});
 messageInput.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey) {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
     if (!sendButton.disabled) {chatForm.requestSubmit();}
   }
@@ -751,31 +1004,58 @@ modeSelect.addEventListener("change", () => {
 });
 
 refreshButton.addEventListener("click", () => {
-  vscode.postMessage({ type: "webviewReady" } satisfies WebviewRequest);
+  modelMenu.open = false;
+  vscode.postMessage({ type: "getModels" } satisfies WebviewRequest);
 });
 
-stopButton.addEventListener("click", () => {
+sessionsToggle.addEventListener("click", () => {
+  const open = !sessionsPanel.open;
+  setAuxiliaryPanel(sessionsPanel, sessionsToggle, open);
+  if (open) {
+    setAuxiliaryPanel(settingsPanel, settingsToggle, false);
+    setAuxiliaryPanel(inspectorPanel, inspectorToggle, false);
+  }
+});
+
+settingsToggle.addEventListener("click", () => {
+  const open = !settingsPanel.open;
+  setAuxiliaryPanel(settingsPanel, settingsToggle, open);
+  if (open) {
+    setAuxiliaryPanel(sessionsPanel, sessionsToggle, false);
+    setAuxiliaryPanel(inspectorPanel, inspectorToggle, false);
+  }
+});
+
+inspectorToggle.addEventListener("click", () => {
+  const open = !inspectorPanel.open;
+  setAuxiliaryPanel(inspectorPanel, inspectorToggle, open);
+  if (open) {
+    setAuxiliaryPanel(sessionsPanel, sessionsToggle, false);
+    setAuxiliaryPanel(settingsPanel, settingsToggle, false);
+  }
+});
+
+sessionsClose.addEventListener("click", () =>
+  setAuxiliaryPanel(sessionsPanel, sessionsToggle, false),
+);
+settingsClose.addEventListener("click", () =>
+  setAuxiliaryPanel(settingsPanel, settingsToggle, false),
+);
+inspectorClose.addEventListener("click", () =>
+  setAuxiliaryPanel(inspectorPanel, inspectorToggle, false),
+);
+
+sendButton.addEventListener("click", (event) => {
   if (!activeRequestId) {return;}
+  event.preventDefault();
   vscode.postMessage({
     type: "cancel",
     requestId: activeRequestId,
   } satisfies WebviewRequest);
 });
 
-newConversationButton.addEventListener("click", () => {
-  if (activeRequestId) {
-    vscode.postMessage({
-      type: "cancel",
-      requestId: activeRequestId,
-    } satisfies WebviewRequest);
-  }
-  state.chatConversation = [];
-  state.agentConversation = [];
-  saveState();
-  messageList.replaceChildren();
-  finishActiveRequest();
-  vscode.postMessage({ type: "newConversation" } satisfies WebviewRequest);
-});
+newConversationButton.addEventListener("click", requestNewSession);
+sessionNewButton.addEventListener("click", requestNewSession);
 
 approveButton.addEventListener("click", () => submitApproval(true));
 rejectButton.addEventListener("click", () => submitApproval(false));
@@ -827,6 +1107,7 @@ historyEnabled.addEventListener("change", () => {
 
 chatForm.addEventListener("submit", (event) => {
   event.preventDefault();
+  if (activeRequestId) {return;}
   if (
     status !== "ready" ||
     activeRequestId ||
@@ -847,6 +1128,7 @@ chatForm.addEventListener("submit", (event) => {
   streamedThinking = "";
   activeAssistantItem = null;
   messageInput.value = "";
+  resizeMessageInput();
   setStatus("generating");
   saveState();
 

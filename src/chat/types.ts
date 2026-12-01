@@ -152,9 +152,18 @@ export interface ActiveExecutionSnapshot {
   inspector: InspectorSnapshot;
 }
 
+export interface ChatSessionSummary {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface WebviewStateSnapshot {
   preferences: ChatPreferences;
   models: Array<{ name: string; size: number; modifiedAt: string }>;
+  sessions: ChatSessionSummary[];
+  currentSessionId: string;
   status: ChatStatus;
   chatConversation: ConversationMessage[];
   agentConversation: AgentMessage[];
@@ -168,6 +177,7 @@ export type WebviewRequest =
   | { type: "getModels" }
   | { type: "chat"; requestId: string; payload: ChatPayload }
   | { type: "agent"; requestId: string; payload: AgentPayload }
+  | { type: "switchSession"; sessionId: string }
   | { type: "cancel"; requestId: string }
   | { type: "approveTool"; approvalId: string; approved: boolean }
   | { type: "newConversation" };
@@ -188,6 +198,11 @@ export type InspectorPayload =
 
 export type ExtensionResponse =
   | { type: "stateSync"; state: WebviewStateSnapshot }
+  | {
+      type: "sessions";
+      sessions: ChatSessionSummary[];
+      currentSessionId: string;
+    }
   | { type: "inspectorUpdate"; requestId: string; inspector: InspectorSnapshot }
   | { type: "status"; status: ChatStatus; message?: string }
   | {

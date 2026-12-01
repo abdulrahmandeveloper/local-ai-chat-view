@@ -10,93 +10,161 @@
 <body>
 	<main class="chat">
 		<header class="chat__header">
-			<h1>Local AI Chat</h1>
-			<label for="mode-select">Mode</label>
-			<select id="mode-select" aria-label="Chat mode">
-				<option value="chat">Chat</option>
-				<option value="agent">Agent</option>
-			</select>
-			<div class="model-row">
-				<label for="model-select">Model</label>
-				<button id="refresh-button" type="button" title="Refresh installed models" aria-label="Refresh installed models">Refresh</button>
-			</div>
-			<select id="model-select" aria-describedby="connection-status">
-				<option value="">Connecting to Ollama...</option>
-			</select>
-			<div id="connection-status" class="status status--connecting" role="status">Connecting...</div>
-			<div id="execution-state" class="execution-state" role="status" hidden></div>
-			<div id="agent-status" class="agent-status" role="status" hidden></div>
-			<div class="header-actions">
-				<button id="new-conversation-button" type="button">New conversation</button>
-				<button id="stop-button" type="button" hidden>Stop</button>
+			<div class="header-toolbar">
+				<h1>Local AI</h1>
+				<div class="header-actions" aria-label="Conversation actions">
+					<button id="new-conversation-button" class="icon-button" type="button" title="New conversation" aria-label="New conversation">
+						<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>
+					</button>
+					<button id="sessions-toggle" class="icon-button" type="button" title="Sessions" aria-label="Sessions" aria-controls="sessions-panel" aria-expanded="false">
+						<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+					</button>
+					<button id="settings-toggle" class="icon-button" type="button" title="Settings" aria-label="Settings" aria-controls="settings-panel" aria-expanded="false">
+						<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8 8 0 0 1-1.5.9l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.5-.9l-1.7.7-1.4-2.4 1.4-1.1a7 7 0 0 1 0-1.8l-1.4-1.1 1.4-2.4 1.7.7a8 8 0 0 1 1.5-.9l.3-1.8h2.8l.3 1.8a8 8 0 0 1 1.5.9l1.7-.7 1.4 2.4-1.4 1.1a7 7 0 0 1 0 1.8Z"/></svg>
+					</button>
+				</div>
 			</div>
 		</header>
-		<ol id="messages" class="messages" aria-live="polite" aria-label="Conversation"></ol>
-		<form id="chat-form" class="composer">
-			<details class="settings">
-				<summary>Settings</summary>
-				<div class="settings-grid">
-					<label for="context-length">Context length
-						<input id="context-length" type="number" min="256" max="131072" step="256" value="4096">
-					</label>
-					<label for="temperature">Temperature
-						<input id="temperature" type="number" min="0" max="2" step="0.1" placeholder="Model default">
-					</label>
-					<label for="max-output">Maximum output tokens
-						<input id="max-output" type="number" min="1" max="131072" step="1" placeholder="Model default">
-					</label>
-					<label for="reasoning-effort">Reasoning effort
-						<select id="reasoning-effort">
-							<option value="">Model default</option>
-							<option value="low">Low</option>
-							<option value="medium">Medium</option>
-							<option value="high">High</option>
-						</select>
-					</label>
-					<label id="iterations-setting" for="max-iterations">Maximum agent iterations
-						<input id="max-iterations" type="number" min="1" max="16" step="1" value="8">
-					</label>
-					<label class="settings-wide" for="system-prompt">System prompt
-						<textarea id="system-prompt" rows="2" placeholder="Optional system prompt"></textarea>
-					</label>
-					<label class="settings-wide checkbox-label" for="history-enabled">
-						<input id="history-enabled" type="checkbox" checked>
-						Send previous conversation messages
-					</label>
+
+		<details id="sessions-panel" class="auxiliary-panel sessions-panel">
+			<summary class="visually-hidden">Conversation sessions</summary>
+			<div class="auxiliary-panel__heading">
+				<h2>Sessions</h2>
+				<div class="panel-actions">
+					<button id="session-new-button" class="button button--secondary" type="button">New conversation</button>
+					<button id="sessions-close" class="icon-button panel-close" type="button" title="Close sessions" aria-label="Close sessions">×</button>
 				</div>
+			</div>
+			<ul id="session-list" class="session-list" aria-label="Conversation sessions"></ul>
+		</details>
+
+		<details id="settings-panel" class="auxiliary-panel">
+			<summary class="visually-hidden">Inference settings</summary>
+			<div class="auxiliary-panel__heading">
+				<h2>Settings</h2>
+				<button id="settings-close" class="icon-button panel-close" type="button" title="Close settings" aria-label="Close settings">×</button>
+			</div>
+			<div class="settings-grid">
+				<label for="context-length">Context length
+					<input id="context-length" type="number" min="256" max="131072" step="256" value="4096">
+				</label>
+				<label for="temperature">Temperature
+					<input id="temperature" type="number" min="0" max="2" step="0.1" placeholder="Model default">
+				</label>
+				<label for="max-output">Maximum output tokens
+					<input id="max-output" type="number" min="1" max="131072" step="1" placeholder="Model default">
+				</label>
+				<label for="reasoning-effort">Reasoning effort
+					<select id="reasoning-effort">
+						<option value="">Model default</option>
+						<option value="low">Low</option>
+						<option value="medium">Medium</option>
+						<option value="high">High</option>
+					</select>
+				</label>
+				<label id="iterations-setting" for="max-iterations">Maximum agent iterations
+					<input id="max-iterations" type="number" min="1" max="16" step="1" value="8">
+				</label>
+				<label class="settings-wide" for="system-prompt">System prompt
+					<textarea id="system-prompt" rows="2" placeholder="Optional system prompt"></textarea>
+				</label>
+				<label class="settings-wide checkbox-label" for="history-enabled">
+					<input id="history-enabled" type="checkbox" checked>
+					Send previous conversation messages
+				</label>
+			</div>
+		</details>
+
+		<details id="inspector" class="auxiliary-panel inspector">
+			<summary class="visually-hidden">Request and execution inspector</summary>
+			<div class="auxiliary-panel__heading">
+				<h2>Inspector</h2>
+				<button id="inspector-close" class="icon-button panel-close" type="button" title="Close inspector" aria-label="Close inspector">×</button>
+			</div>
+			<details class="inspector-section">
+				<summary>Exact outgoing request</summary>
+				<pre id="inspector-content">No request submitted yet.</pre>
 			</details>
-			<details id="inspector" class="inspector">
-				<summary>Request inspector</summary>
-				<details>
-					<summary>Exact outgoing request</summary>
-					<pre id="inspector-content">No request submitted yet.</pre>
-				</details>
-				<details>
-					<summary>Performance metrics</summary>
-					<pre id="inspector-metrics">No request metrics yet.</pre>
-				</details>
-				<details>
-					<summary>Execution timeline and raw stream</summary>
-					<pre id="inspector-timeline">No execution events yet.</pre>
-				</details>
+			<details class="inspector-section">
+				<summary>Performance metrics</summary>
+				<pre id="inspector-metrics">No request metrics yet.</pre>
 			</details>
+			<details class="inspector-section">
+				<summary>Execution timeline and raw stream</summary>
+				<pre id="inspector-timeline">No execution events yet.</pre>
+			</details>
+		</details>
+
+		<ol id="messages" class="messages" aria-live="polite" aria-label="Conversation">
+			<li id="execution-status" class="execution-status" hidden>
+				<span id="execution-state" role="status" hidden></span>
+				<span id="agent-status" role="status" hidden></span>
+			</li>
+		</ol>
+
+		<form id="chat-form" class="composer">
 			<section id="approval-panel" class="approval" aria-live="polite" hidden>
-				<strong id="approval-title">Approval required</strong>
-				<div id="approval-operation"></div>
+				<div class="approval__heading">
+					<strong id="approval-title">Approval required</strong>
+					<span id="approval-operation"></span>
+				</div>
 				<code id="approval-path"></code>
 				<pre id="approval-diff"></pre>
 				<div class="approval-actions">
-					<button id="approve-button" type="button">Approve</button>
-					<button id="reject-button" type="button">Reject</button>
+					<button id="approve-button" class="button button--primary" type="button">Approve</button>
+					<button id="reject-button" class="button button--secondary" type="button">Reject</button>
 				</div>
 			</section>
-			<label class="visually-hidden" for="message-input">Message</label>
-			<textarea id="message-input" rows="3" placeholder="Write a message" required></textarea>
-			<div class="composer-actions">
-				<span id="message-count" class="message-count">0 messages</span>
-				<button id="send-button" type="submit" disabled>Send</button>
+			<div class="composer__input-shell">
+				<div class="composer__input-row">
+					<label class="visually-hidden" for="message-input">Message</label>
+					<textarea id="message-input" rows="1" placeholder="Describe your task…" required></textarea>
+					<button id="send-button" class="icon-button send-button" type="submit" disabled title="Send message" aria-label="Send message">
+						<span class="send-button__label visually-hidden">Send message</span>
+						<svg id="send-button-icon" class="send-button__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+					</button>
+				</div>
+				<div class="composer__toolbar">
+					<div class="composer__selectors">
+						<label class="visually-hidden" for="mode-select">Chat mode</label>
+						<div class="select-control select-control--mode">
+							<select id="mode-select" aria-label="Chat mode">
+								<option value="chat">Chat</option>
+								<option value="agent">Agent</option>
+							</select>
+							<span class="select-control__chevron" aria-hidden="true"></span>
+						</div>
+						<div class="model-selector">
+							<label class="visually-hidden" for="model-select">Model</label>
+							<div class="select-control select-control--model">
+								<select id="model-select" aria-label="Model" aria-describedby="connection-status">
+									<option value="">Connecting to Ollama...</option>
+								</select>
+								<span class="select-control__chevron" aria-hidden="true"></span>
+							</div>
+							<details id="model-menu" class="model-menu">
+								<summary class="icon-button" title="Model options" aria-label="Model options">
+									<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
+								</summary>
+								<div class="model-menu__items">
+									<button id="refresh-button" class="model-menu__action" type="button">
+										<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5"/><path d="M19 12a7 7 0 1 1-2-5"/></svg>
+										Refresh models
+									</button>
+								</div>
+							</details>
+						</div>
+					</div>
+				</div>
 			</div>
 		</form>
+		<footer class="bottom-bar">
+			<div id="connection-status" class="status status--connecting" role="status">Connecting...</div>
+			<button id="inspector-toggle" class="text-button" type="button" title="Request and execution inspector" aria-controls="inspector" aria-expanded="false">
+				<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
+				Inspector
+			</button>
+		</footer>
 	</main>
 	<script nonce="{{nonce}}" src="{{scriptUri}}"></script>
 </body>
