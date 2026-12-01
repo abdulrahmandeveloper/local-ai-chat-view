@@ -2,6 +2,7 @@ import { realpathSync } from "node:fs";
 import { lstat as lstatAsync, realpath as realpathAsync } from "node:fs/promises";
 import * as path from "node:path";
 import * as vscode from "vscode";
+import { MAX_ATTACHMENT_BYTES } from "../attachments/constants/limits.constants";
 
 export interface WorkspaceOperation {
   kind: "createDirectory" | "createFile" | "editFile";
@@ -21,7 +22,6 @@ export interface PreparedWorkspaceChange {
 }
 
 const MAX_FILE_BYTES = 256 * 1024;
-const MAX_ATTACHMENT_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_DIRECTORY_ENTRIES = 100;
 const MAX_SEARCH_RESULTS = 100;
 const MAX_CODE_SEARCH_FILES = 200;
@@ -147,12 +147,12 @@ export class WorkspaceService {
     if (stat.type & vscode.FileType.Directory) {
       throw new Error("The requested attachment is a directory.");
     }
-    if (stat.size > MAX_ATTACHMENT_FILE_BYTES) {
-      throw new Error(`Attachment exceeds the ${MAX_ATTACHMENT_FILE_BYTES}-byte limit.`);
+    if (stat.size > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`Attachment exceeds the ${MAX_ATTACHMENT_BYTES}-byte limit.`);
     }
     const bytes = await vscode.workspace.fs.readFile(uri);
-    if (bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES) {
-      throw new Error(`Attachment exceeds the ${MAX_ATTACHMENT_FILE_BYTES}-byte limit.`);
+    if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`Attachment exceeds the ${MAX_ATTACHMENT_BYTES}-byte limit.`);
     }
     return bytes;
   }
