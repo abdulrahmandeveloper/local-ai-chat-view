@@ -7,8 +7,9 @@ let chatViewProvider: ChatViewProvider | undefined;
 
 // This method is called when your extension is activated
 // Your extension is activated the very first time the command is executed
-export function activate(context: vscode.ExtensionContext) {
-	chatViewProvider = new ChatViewProvider(context.extensionUri);
+export async function activate(context: vscode.ExtensionContext) {
+	chatViewProvider = new ChatViewProvider(context.extensionUri, context.globalStorageUri);
+	await chatViewProvider.initialize();
 	context.subscriptions.push(
 		vscode.window.registerWebviewViewProvider(
 			ChatViewProvider.viewType,
@@ -35,7 +36,7 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 // This method is called when your extension is deactivated
-export function deactivate() {
-	chatViewProvider?.dispose();
+export async function deactivate() {
+	await chatViewProvider?.deactivate();
 	chatViewProvider = undefined;
 }

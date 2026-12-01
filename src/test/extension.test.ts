@@ -1,12 +1,40 @@
 import * as assert from "assert";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { AgentService } from "../agent/AgentService";
+import { selectAgentContext, selectChatContext } from "../agent/contextBudget";
 import { ToolRegistry } from "../agent/ToolRegistry";
-import { ChatPayload, AgentPayload, ToolCall } from "../chat/types";
+import {
+  AgentPayload,
+  ChatPayload,
+  PersistedSession,
+  ToolCall,
+} from "../chat/types";
 import { ChatViewProvider } from "../chat/ChatViewProvider";
+import { SessionStore } from "../chat/SessionStore";
+import {
+  canonicalizeExistingStorageDirectory,
+  resolveSessionStorageLocation,
+} from "../chat/sessionStorageLocation";
+import {
+  createSessionStorageDraft,
+  sessionStorageDraftNeedsApply,
+  synchronizeSessionStorageDraft,
+  updateSessionStorageMode,
+  updateSessionStoragePath,
+} from "../chat/sessionStorageDraft";
 import { OllamaService } from "../service/ollama-service";
 import { WorkspaceService } from "../services/WorkspaceService";
 
@@ -96,6 +124,24 @@ function createMockView(
   };
 }
 
+async function createTestProvider(
+  storagePath?: string,
+  configuredStoragePath = "",
+): Promise<{
+  provider: ChatViewProvider;
+  storagePath: string;
+}> {
+  const resolvedStoragePath =
+    storagePath ?? await mkdtemp(path.join(os.tmpdir(), "local-ai-session-provider-"));
+  const provider = new ChatViewProvider(
+    vscode.Uri.file(path.resolve(__dirname, "../..")),
+    vscode.Uri.file(resolvedStoragePath),
+    configuredStoragePath,
+  );
+  await provider.initialize();
+  return { provider, storagePath: resolvedStoragePath };
+}
+
 async function waitFor(
   predicate: () => boolean,
   failureMessage: string,
@@ -114,6 +160,28 @@ function isMessageType(message: unknown, type: string): boolean {
     "type" in message &&
     message.type === type
   );
+}
+
+function storedSession(id: string, title: string): PersistedSession {
+  return {
+    schemaVersion: 1,
+    revision: 0,
+    id,
+    title,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    titleIsCustom: true,
+    preferences: {
+      mode: "chat",
+      systemPrompt: "",
+      numCtx: 4096,
+      historyEnabled: true,
+      maxIterations: 8,
+    },
+    chatConversation: [{ role: "user", content: `Transcript for ${title}` }],
+    agentConversation: [],
+    executionStatus: "completed",
+  };
 }
 
 suite("Extension Test Suite", function () {
@@ -150,6 +218,761 @@ suite("Extension Test Suite", function () {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  test("session storage serializes revisions and prevents stale recreation", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-ai-session-store-"));
+    const first = new SessionStore(root);
+    const second = new SessionStore(root);
+    const id = "a".repeat(32);
+    const base: PersistedSession = {
+      schemaVersion: 1,
+      revision: 0,
+      id,
+      title: "First title",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      titleIsCustom: false,
+      preferences: {
+        mode: "chat",
+        systemPrompt: "",
+        numCtx: 4096,
+        historyEnabled: true,
+        maxIterations: 8,
+      },
+      chatConversation: [{ role: "user", content: "Remember this" }],
+      agentConversation: [],
+      executionStatus: "completed",
+    };
+    try {
+      await first.initialize();
+      await second.initialize();
+      const lease = await first.acquireSessionLock(id);
+      assert.ok(lease);
+      assert.strictEqual(await second.acquireSessionLock(id), undefined);
+      assert.strictEqual(await first.saveSession(base, lease), 1);
+      const revisions = await Promise.all([
+        first.saveSession({ ...base, revision: 1, title: "Second title" }, lease),
+        first.saveSession({ ...base, revision: 1, title: "Third title" }, lease),
+      ]);
+      assert.deepStrictEqual(revisions, [2, 3]);
+      assert.strictEqual((await first.loadSession(id))?.revision, 3);
+
+      await first.releaseSessionLock(lease);
+      const nextLease = await second.acquireSessionLock(id);
+      assert.ok(nextLease);
+      await second.deleteSession(id, nextLease);
+      await assert.rejects(
+        first.saveSession({ ...base, revision: 3 }, lease),
+        /editing lock was lost/i,
+      );
+      assert.strictEqual(await second.loadSession(id), undefined);
+      assert.deepStrictEqual((await second.listSessions()).sessions, []);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("session corruption is quarantined without hiding other conversations", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-ai-session-recovery-"));
+    const store = new SessionStore(root);
+    const goodId = "b".repeat(32);
+    const damagedId = "c".repeat(32);
+    const session: PersistedSession = {
+      schemaVersion: 1,
+      revision: 0,
+      id: goodId,
+      title: "Good session",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      titleIsCustom: false,
+      preferences: {
+        mode: "chat",
+        systemPrompt: "",
+        numCtx: 4096,
+        historyEnabled: true,
+        maxIterations: 8,
+      },
+      chatConversation: [],
+      agentConversation: [],
+      executionStatus: "idle",
+    };
+    try {
+      await store.initialize();
+      const lease = await store.acquireSessionLock(goodId);
+      assert.ok(lease);
+      await store.saveSession(session, lease);
+      await store.releaseSessionLock(lease);
+      await writeFile(path.join(root, "sessions", `${damagedId}.json`), "{broken");
+      await writeFile(
+        path.join(root, "sessions-index.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          sessions: [
+            { id: goodId, title: "Good session", createdAt: 1, updatedAt: 2 },
+            { id: damagedId, title: "Broken session", createdAt: 1, updatedAt: 2 },
+          ],
+        }),
+      );
+
+      await assert.rejects(store.loadSession(damagedId), /damaged/i);
+      assert.deepStrictEqual(
+        (await store.listSessions()).sessions.map((item) => item.id),
+        [goodId],
+      );
+      assert.ok((await readdir(path.join(root, "sessions"))).some((name) =>
+        name.startsWith(`${damagedId}.json.corrupt-`),
+      ));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("session storage rejects symlinked transcripts without reading their targets", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-ai-session-symlink-"));
+    const outsideRoot = await mkdtemp(path.join(os.tmpdir(), "local-ai-session-target-"));
+    const store = new SessionStore(root);
+    const id = "d".repeat(32);
+    const outsideFile = path.join(outsideRoot, "outside.json");
+    try {
+      await store.initialize();
+      await writeFile(outsideFile, "sensitive external data");
+      await symlink(outsideFile, path.join(root, "sessions", `${id}.json`));
+      await assert.rejects(store.loadSession(id), /damaged/i);
+      assert.strictEqual(await readFile(outsideFile, "utf8"), "sensitive external data");
+    } finally {
+      await Promise.all([
+        rm(root, { recursive: true, force: true }),
+        rm(outsideRoot, { recursive: true, force: true }),
+      ]);
+    }
+  });
+
+  test("session storage resolves default and custom paths and rejects unavailable directories", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-ai-storage-location-"));
+    try {
+      assert.deepStrictEqual(
+        resolveSessionStorageLocation("", root),
+        { path: path.resolve(root), isDefault: true },
+      );
+      assert.deepStrictEqual(
+        resolveSessionStorageLocation(path.join(root, "custom"), root),
+        { path: path.join(root, "custom"), isDefault: false },
+      );
+      assert.throws(
+        () => resolveSessionStorageLocation("relative/storage", root),
+        /absolute/i,
+      );
+      assert.strictEqual(await canonicalizeExistingStorageDirectory(root), await realpath(root));
+      await assert.rejects(
+        canonicalizeExistingStorageDirectory(path.join(root, "unmounted")),
+        /ENOENT/,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("session storage draft keeps Browse selections separate from synchronized active state", () => {
+    const activeDefault = {
+      path: "/vscode/global-storage",
+      isDefault: true,
+      available: true,
+    };
+    const selectedDirectory = "/media/abdulrahman/Partition-D/local-ai-chat";
+    let draft = createSessionStorageDraft(activeDefault);
+    draft = updateSessionStoragePath(draft, selectedDirectory);
+
+    const synchronized = synchronizeSessionStorageDraft(draft, {
+      path: "/another/window/global-storage",
+      isDefault: true,
+      available: true,
+    });
+    assert.strictEqual(synchronized.mode, "custom");
+    assert.strictEqual(synchronized.customPath, selectedDirectory);
+    assert.strictEqual(sessionStorageDraftNeedsApply(synchronized, activeDefault), true);
+
+    const cancelledPickerDraft = synchronized;
+    assert.strictEqual(cancelledPickerDraft.customPath, selectedDirectory);
+
+    draft = updateSessionStorageMode(synchronized, "default");
+    assert.strictEqual(draft.customPath, selectedDirectory);
+    assert.strictEqual(sessionStorageDraftNeedsApply(draft, activeDefault), false);
+    draft = updateSessionStorageMode(draft, "custom");
+    assert.strictEqual(draft.customPath, selectedDirectory);
+    assert.strictEqual(sessionStorageDraftNeedsApply(draft, activeDefault), true);
+  });
+
+  test("copy and move migrations verify destination sessions before cleanup", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-ai-storage-move-"));
+    const sourcePath = path.join(root, "source");
+    const copyPath = path.join(root, "destination-copy");
+    const movePath = path.join(root, "destination-move");
+    const source = new SessionStore(sourcePath);
+    const copy = new SessionStore(copyPath);
+    const destination = new SessionStore(movePath);
+    const id = "e".repeat(32);
+    try {
+      await source.initialize();
+      await copy.initialize();
+      await destination.initialize();
+      const lease = await source.acquireSessionLock(id);
+      assert.ok(lease);
+      await source.saveSession(storedSession(id, "Move this session"), lease);
+      await source.setLastSession(id);
+      await source.releaseSessionLock(lease);
+
+      const copyResult = await source.migrateSessionsTo(
+        copy,
+        async () => undefined,
+        false,
+      );
+      assert.strictEqual(copyResult.copied, 1);
+      assert.strictEqual((await source.loadSession(id))?.title, "Move this session");
+      assert.strictEqual((await copy.loadSession(id))?.title, "Move this session");
+
+      let settingUpdated = false;
+      const result = await source.migrateSessionsTo(
+        destination,
+        async () => {
+          assert.strictEqual((await destination.loadSession(id))?.title, "Move this session");
+          settingUpdated = true;
+        },
+        true,
+      );
+      assert.strictEqual(settingUpdated, true);
+      assert.strictEqual(result.copied, 1);
+      assert.deepStrictEqual(result.originalCleanupErrors, []);
+      assert.strictEqual(await source.loadSession(id), undefined);
+      assert.strictEqual((await destination.loadSession(id))?.title, "Move this session");
+      assert.strictEqual((await destination.listSessions()).lastSessionId, id);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("failed migration rolls back copies and destination conflicts are never overwritten", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-ai-storage-rollback-"));
+    const source = new SessionStore(path.join(root, "source"));
+    const destination = new SessionStore(path.join(root, "destination"));
+    const id = "f".repeat(32);
+    try {
+      await source.initialize();
+      await destination.initialize();
+      const sourceLease = await source.acquireSessionLock(id);
+      assert.ok(sourceLease);
+      await source.saveSession(storedSession(id, "Original"), sourceLease);
+      await source.releaseSessionLock(sourceLease);
+
+      await assert.rejects(
+        source.migrateSessionsTo(destination, async () => {
+          throw new Error("Configuration update failed.");
+        }, false),
+        /Configuration update failed/,
+      );
+      assert.strictEqual((await source.loadSession(id))?.title, "Original");
+      assert.deepStrictEqual(await destination.listSessionFileIds(), []);
+
+      const destinationLease = await destination.acquireSessionLock(id);
+      assert.ok(destinationLease);
+      await destination.saveSession(storedSession(id, "Do not replace"), destinationLease);
+      await destination.releaseSessionLock(destinationLease);
+      let settingUpdated = false;
+      await assert.rejects(
+        source.migrateSessionsTo(destination, async () => { settingUpdated = true; }, false),
+        /matching session file/i,
+      );
+      assert.strictEqual(settingUpdated, false);
+      assert.strictEqual((await source.loadSession(id))?.title, "Original");
+      assert.strictEqual((await destination.loadSession(id))?.title, "Do not replace");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("migration barriers reject concurrent writers and release after a blocked attempt", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-ai-storage-locks-"));
+    const source = new SessionStore(path.join(root, "source"));
+    const otherWindow = new SessionStore(path.join(root, "source"));
+    const destination = new SessionStore(path.join(root, "destination"));
+    const id = "1".repeat(32);
+    try {
+      await source.initialize();
+      await otherWindow.initialize();
+      await destination.initialize();
+      const sessionLease = await otherWindow.acquireSessionLock(id);
+      assert.ok(sessionLease);
+      await otherWindow.saveSession(storedSession(id, "Concurrent"), sessionLease);
+      await assert.rejects(
+        source.migrateSessionsTo(destination, async () => undefined, false),
+        /edited in another VS Code window/i,
+      );
+      let storageSwitchCommitted = false;
+      await assert.rejects(
+        source.commitStorageSwitchWithoutMigration(async () => {
+          storageSwitchCommitted = true;
+        }),
+        /edited in another VS Code window/i,
+      );
+      assert.strictEqual(storageSwitchCommitted, false);
+      const barrier = await source.acquireMigrationBarrier();
+      assert.ok(barrier);
+      assert.strictEqual(await otherWindow.acquireSessionLock("2".repeat(32)), undefined);
+      await source.releaseMigrationBarrier(barrier);
+      const freshLease = await otherWindow.acquireSessionLock("2".repeat(32));
+      assert.ok(freshLease);
+      await otherWindow.releaseSessionLock(freshLease);
+      await otherWindow.releaseSessionLock(sessionLease);
+      assert.strictEqual((await source.loadSession(id))?.title, "Concurrent");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("custom storage starts at its configured global directory and never falls back when missing", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-ai-configured-storage-"));
+    const defaultRoot = path.join(root, "default-global-storage");
+    const customRoot = path.join(root, "custom-global-storage");
+    const unavailableRoot = path.join(root, "unmounted-storage");
+    await mkdir(customRoot, { recursive: true });
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ models: [] }), { status: 200 });
+    let activeProvider: ChatViewProvider | undefined;
+    try {
+      const custom = await createTestProvider(defaultRoot, customRoot);
+      activeProvider = custom.provider;
+      const customView = createMockView();
+      custom.provider.resolveWebviewView(customView.view);
+      customView.send({ type: "webviewReady" });
+      type StorageState = {
+        sessionStorage: {
+          path: string;
+          isDefault: boolean;
+          available: boolean;
+        };
+      };
+      const latestStorageState = (view: ReturnType<typeof createMockView>) =>
+        [...view.messages].reverse().find((message) => isMessageType(message, "stateSync")) as
+          | { state?: StorageState }
+          | undefined;
+      await waitFor(
+        () => latestStorageState(customView)?.state !== undefined,
+        "The custom storage state was not synchronized.",
+      );
+      assert.deepStrictEqual(latestStorageState(customView)?.state?.sessionStorage, {
+        path: await realpath(customRoot),
+        isDefault: false,
+        available: true,
+      });
+      await assert.rejects(access(path.join(defaultRoot, "sessions")), /ENOENT/);
+      await custom.provider.deactivate();
+      activeProvider = undefined;
+
+      const unavailable = await createTestProvider(defaultRoot, unavailableRoot);
+      activeProvider = unavailable.provider;
+      const unavailableView = createMockView();
+      unavailable.provider.resolveWebviewView(unavailableView.view);
+      unavailableView.send({ type: "webviewReady" });
+      await waitFor(
+        () => latestStorageState(unavailableView)?.state !== undefined,
+        "Unavailable storage information was not synchronized.",
+      );
+      const unavailableState = latestStorageState(unavailableView)?.state?.sessionStorage;
+      assert.strictEqual(unavailableState?.available, false);
+      assert.strictEqual(unavailableState?.path, unavailableRoot);
+      await assert.rejects(access(path.join(defaultRoot, "sessions")), /ENOENT/);
+      await unavailable.provider.deactivate();
+      activeProvider = undefined;
+    } finally {
+      globalThis.fetch = originalFetch;
+      await activeProvider?.deactivate();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("Browse selection stays a draft until Apply and the global location survives restart", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-ai-storage-apply-"));
+    const defaultRoot = path.join(root, "default");
+    const customRoot = path.join(root, "custom");
+    await mkdir(defaultRoot, { recursive: true });
+    await mkdir(customRoot, { recursive: true });
+    const configuration = vscode.workspace.getConfiguration("localAI.sessions");
+    const previousGlobalPath = configuration.inspect<string>("storagePath")?.globalValue;
+    const originalFetch = globalThis.fetch;
+    const originalShowOpenDialog = Object.getOwnPropertyDescriptor(
+      vscode.window,
+      "showOpenDialog",
+    );
+    const originalShowQuickPick = Object.getOwnPropertyDescriptor(
+      vscode.window,
+      "showQuickPick",
+    );
+    let activeProvider: ChatViewProvider | undefined;
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ models: [] }), { status: 200 });
+
+    try {
+      await configuration.update(
+        "storagePath",
+        undefined,
+        vscode.ConfigurationTarget.Global,
+      );
+      Object.defineProperty(vscode.window, "showOpenDialog", {
+        configurable: true,
+        value: async () => [vscode.Uri.file(customRoot)],
+      });
+      Object.defineProperty(vscode.window, "showQuickPick", {
+        configurable: true,
+        value: async (items: readonly { action: string }[]) =>
+          items.find((item) => item.action === "none"),
+      });
+
+      const provider = new ChatViewProvider(
+        vscode.Uri.file(path.resolve(__dirname, "../..")),
+        vscode.Uri.file(defaultRoot),
+        "",
+      );
+      activeProvider = provider;
+      await provider.initialize();
+      const view = createMockView();
+      provider.resolveWebviewView(view.view);
+      view.send({ type: "webviewReady" });
+
+      view.send({ type: "browseSessionStorage" });
+      await waitFor(
+        () =>
+          view.messages.some(
+            (message) =>
+              isMessageType(message, "sessionStoragePathSelected") &&
+              (message as { path?: string }).path === customRoot,
+          ),
+        "Browse did not return the selected absolute directory.",
+      );
+      assert.strictEqual(
+        configuration.inspect<string>("storagePath")?.globalValue,
+        undefined,
+        "Browsing must not change the active global storage location.",
+      );
+
+      view.send({
+        type: "changeSessionStorage",
+        isDefault: false,
+        path: customRoot,
+      });
+      await waitFor(
+        () =>
+          view.messages.some(
+            (message) =>
+              isMessageType(message, "sessionStorageOperation") &&
+              (message as { state?: string }).state === "succeeded",
+          ),
+        "Applying the selected directory did not finish successfully.",
+      );
+      assert.strictEqual(
+        configuration.inspect<string>("storagePath")?.globalValue,
+        customRoot,
+        "Apply must persist the custom path in global configuration.",
+      );
+      await provider.deactivate();
+      activeProvider = undefined;
+
+      const restarted = new ChatViewProvider(
+        vscode.Uri.file(path.resolve(__dirname, "../..")),
+        vscode.Uri.file(defaultRoot),
+      );
+      activeProvider = restarted;
+      await restarted.initialize();
+      const restartedView = createMockView();
+      restarted.resolveWebviewView(restartedView.view);
+      restartedView.send({ type: "webviewReady" });
+      const canonicalCustomRoot = await realpath(customRoot);
+      await waitFor(
+        () =>
+          restartedView.messages.some(
+            (message) =>
+              isMessageType(message, "stateSync") &&
+              (message as {
+                state?: { sessionStorage?: { path?: string } };
+              }).state?.sessionStorage?.path === canonicalCustomRoot,
+          ),
+        "The custom location was not restored after provider restart.",
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalShowOpenDialog) {
+        Object.defineProperty(vscode.window, "showOpenDialog", originalShowOpenDialog);
+      } else {
+        Reflect.deleteProperty(vscode.window, "showOpenDialog");
+      }
+      if (originalShowQuickPick) {
+        Object.defineProperty(vscode.window, "showQuickPick", originalShowQuickPick);
+      } else {
+        Reflect.deleteProperty(vscode.window, "showQuickPick");
+      }
+      await activeProvider?.deactivate();
+      await configuration.update(
+        "storagePath",
+        previousGlobalPath,
+        vscode.ConfigurationTarget.Global,
+      );
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("other windows follow a committed global storage change without migrating twice", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-ai-storage-windows-"));
+    const sourcePath = path.join(root, "source");
+    const destinationPath = path.join(root, "destination");
+    await mkdir(sourcePath, { recursive: true });
+    await mkdir(destinationPath, { recursive: true });
+    const source = new SessionStore(sourcePath);
+    const sessionId = "2".repeat(32);
+    await source.initialize();
+    const sourceLease = await source.acquireSessionLock(sessionId);
+    assert.ok(sourceLease);
+    await source.saveSession(storedSession(sessionId, "Keep source intact"), sourceLease);
+    await source.setLastSession(sessionId);
+    await source.releaseSessionLock(sourceLease);
+
+    const configuration = vscode.workspace.getConfiguration("localAI.sessions");
+    const previousGlobalPath = configuration.inspect<string>("storagePath")?.globalValue;
+    const originalFetch = globalThis.fetch;
+    let firstProvider: ChatViewProvider | undefined;
+    let secondProvider: ChatViewProvider | undefined;
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ models: [] }), { status: 200 });
+
+    try {
+      await configuration.update(
+        "storagePath",
+        sourcePath,
+        vscode.ConfigurationTarget.Global,
+      );
+      firstProvider = new ChatViewProvider(
+        vscode.Uri.file(path.resolve(__dirname, "../..")),
+        vscode.Uri.file(path.join(root, "first-global")),
+      );
+      secondProvider = new ChatViewProvider(
+        vscode.Uri.file(path.resolve(__dirname, "../..")),
+        vscode.Uri.file(path.join(root, "second-global")),
+      );
+      await Promise.all([firstProvider.initialize(), secondProvider.initialize()]);
+      const firstView = createMockView();
+      const secondView = createMockView();
+      firstProvider.resolveWebviewView(firstView.view);
+      secondProvider.resolveWebviewView(secondView.view);
+      firstView.send({ type: "webviewReady" });
+      secondView.send({ type: "webviewReady" });
+
+      await configuration.update(
+        "storagePath",
+        destinationPath,
+        vscode.ConfigurationTarget.Global,
+      );
+      const destinationPathCanonical = await realpath(destinationPath);
+      const reachedDestination = (view: ReturnType<typeof createMockView>) =>
+        view.messages.some(
+          (message) =>
+            isMessageType(message, "stateSync") &&
+            (message as {
+              state?: { sessionStorage?: { path?: string } };
+            }).state?.sessionStorage?.path === destinationPathCanonical,
+        );
+      await waitFor(
+        () => reachedDestination(firstView) && reachedDestination(secondView),
+        "Both windows did not follow the committed global storage location.",
+      );
+      assert.strictEqual(
+        configuration.inspect<string>("storagePath")?.globalValue,
+        destinationPath,
+        "A listener must not revert the committed global setting.",
+      );
+      const sourceRecord = JSON.parse(
+        await readFile(
+          path.join(sourcePath, "sessions", `${sessionId}.json`),
+          "utf8",
+        ),
+      ) as PersistedSession;
+      assert.strictEqual(sourceRecord.title, "Keep source intact");
+      assert.deepStrictEqual(
+        (await readdir(path.join(destinationPath, "sessions"))).filter((name) =>
+          name.endsWith(".json"),
+        ),
+        [],
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      await Promise.all([
+        firstProvider?.deactivate(),
+        secondProvider?.deactivate(),
+      ]);
+      await configuration.update(
+        "storagePath",
+        previousGlobalPath,
+        vscode.ConfigurationTarget.Global,
+      );
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("session storage cannot change while inference is active", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-ai-storage-active-"));
+    const destination = path.join(root, "destination");
+    await mkdir(destination, { recursive: true });
+    const originalFetch = globalThis.fetch;
+    let activeStreamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    globalThis.fetch = async (input, init) => {
+      if (String(input).endsWith("/api/tags")) {
+        return new Response(JSON.stringify({
+          models: [{
+            name: "test-model",
+            model: "test-model",
+            size: 1200,
+            modified_at: "now",
+          }],
+        }), { status: 200 });
+      }
+      if (String(input).endsWith("/api/ps")) {
+        return new Response(JSON.stringify({ models: [] }), { status: 200 });
+      }
+      init?.signal?.addEventListener("abort", () => {
+        activeStreamController?.error(new DOMException("Aborted", "AbortError"));
+      }, { once: true });
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          activeStreamController = controller;
+          controller.enqueue(
+            new TextEncoder().encode(
+              '{"message":{"role":"assistant","content":"working"},"done":false}\n',
+            ),
+          );
+        },
+      }), { status: 200, headers: { "Content-Type": "application/x-ndjson" } });
+    };
+
+    const { provider } = await createTestProvider();
+    const view = createMockView();
+    try {
+      provider.resolveWebviewView(view.view);
+      view.send({ type: "webviewReady" });
+      await waitFor(
+        () => view.messages.some((message) => isMessageType(message, "models")),
+        "The model list did not load.",
+      );
+      view.send({
+        type: "chat",
+        requestId: "storage-active-request",
+        payload: {
+          model: "test-model",
+          messages: [{ role: "user", content: "Keep going" }],
+          stream: true,
+          options: { num_ctx: 4096 },
+        },
+      });
+      await waitFor(
+        () => view.messages.some(
+          (message) =>
+            isMessageType(message, "chatChunk") &&
+            (message as { requestId?: string }).requestId === "storage-active-request",
+        ),
+        "The active request did not start.",
+      );
+      view.send({
+        type: "changeSessionStorage",
+        isDefault: false,
+        path: destination,
+      });
+      await waitFor(
+        () => view.messages.some(
+          (message) =>
+            isMessageType(message, "sessionStorageOperation") &&
+            (message as { state?: string; message?: string }).state === "failed" &&
+            (message as { message?: string }).message?.includes("active inference"),
+        ),
+        "Storage changes were not blocked during inference.",
+      );
+      assert.deepStrictEqual(await readdir(destination), []);
+      view.send({ type: "cancel", requestId: "storage-active-request" });
+      await waitFor(
+        () => view.messages.some(
+          (message) =>
+            isMessageType(message, "chatCancelled") &&
+            (message as { requestId?: string }).requestId === "storage-active-request",
+        ),
+        "The active request could not be stopped explicitly.",
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      await provider.deactivate();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("context budgeting keeps the current message and complete workspace-safe tool turns", () => {
+    const chatContext = selectChatContext(
+      [
+        { role: "system", content: "System instructions" },
+        { role: "user", content: "x".repeat(5000) },
+        { role: "assistant", content: "older response" },
+        { role: "user", content: "latest question" },
+      ],
+      { num_ctx: 2048 },
+    );
+    assert.deepStrictEqual(chatContext.map((message) => message.content), [
+      "System instructions",
+      "older response",
+      "latest question",
+    ]);
+
+    const toolHistory: AgentPayload["messages"] = [
+      { role: "user", content: "Old workspace request" },
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [{ function: { name: "read_file", arguments: { path: "old.txt" } } }],
+      },
+      { role: "tool", name: "read_file", content: "old workspace contents" },
+      { role: "assistant", content: "Old workspace summary" },
+      { role: "user", content: "Current workspace request" },
+    ];
+    const completeContext = selectAgentContext(
+      toolHistory,
+      { num_ctx: 4096 },
+      "Use only approved workspace tools.",
+      [],
+    );
+    assert.deepStrictEqual(
+      completeContext.map((message) => message.role),
+      ["user", "assistant", "tool", "assistant", "user"],
+    );
+
+    const agentContext = selectAgentContext(
+      toolHistory,
+      { num_ctx: 4096 },
+      "Use only approved workspace tools.",
+      [],
+      true,
+    );
+    assert.deepStrictEqual(
+      agentContext.map((message) => message.content),
+      ["Current workspace request"],
+    );
+
+    const incompleteHistory: AgentPayload["messages"] = [
+      ...toolHistory.slice(0, 2),
+      { role: "user", content: "Another current request" },
+    ];
+    const safeContext = selectAgentContext(
+      incompleteHistory,
+      { num_ctx: 4096 },
+      "Use only approved workspace tools.",
+      [],
+    );
+    assert.deepStrictEqual(
+      safeContext.map((message) => message.content),
+      ["Another current request"],
+    );
   });
 
   test("streamed chat separates thinking and content", async () => {
@@ -241,7 +1064,7 @@ suite("Extension Test Suite", function () {
     }
   });
 
-  test("in-memory sessions preserve conversations when switching", async () => {
+  test("persistent sessions preserve conversations when switching and reopening", async () => {
     const originalFetch = globalThis.fetch;
     let chatCalls = 0;
     let activeStreamController: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -294,9 +1117,7 @@ suite("Extension Test Suite", function () {
       });
     };
 
-    const provider = new ChatViewProvider(
-      vscode.Uri.file(path.resolve(__dirname, "../..")),
-    );
+    const { provider, storagePath } = await createTestProvider();
     const view = createMockView();
     type SessionState = {
       currentSessionId: string;
@@ -306,17 +1127,15 @@ suite("Extension Test Suite", function () {
     };
     const latestState = (): SessionState | undefined => {
       const message = [...view.messages].reverse().find((item) =>
-        isMessageType(item, "stateSync"),
+        isMessageType(item, "stateSync") || isMessageType(item, "sessionLoaded"),
       ) as { state?: SessionState } | undefined;
       return message?.state;
     };
     try {
       provider.resolveWebviewView(view.view);
       view.send({ type: "webviewReady" });
-      await waitFor(
-        () => latestState()?.sessions.length === 1,
-        "The initial session was not listed.",
-      );
+      await waitFor(() => latestState() !== undefined, "The initial state was not received.");
+      assert.strictEqual(latestState()?.sessions.length, 0);
       const firstSessionId = latestState()?.currentSessionId;
       assert.ok(firstSessionId);
 
@@ -335,7 +1154,7 @@ suite("Extension Test Suite", function () {
                 isMessageType(message, "chatDone") &&
                 (message as { requestId?: string }).requestId === requestId,
             ),
-          `Chat request ${requestId} did not finish.`,
+          `Chat request ${requestId} did not finish; messages: ${JSON.stringify(view.messages.slice(-10))}`,
         );
         await waitFor(
           () =>
@@ -344,20 +1163,39 @@ suite("Extension Test Suite", function () {
             ) === true,
           `The response for ${requestId} was not saved to its session.`,
         );
+        await waitFor(
+          () => latestState()?.activeExecution?.active === false,
+          `Request ${requestId} did not reach an idle session state.`,
+        );
       };
 
       await runChat("session-chat-1", "First saved conversation", "Reply 1");
+      await waitFor(
+        () => latestState()?.sessions.length === 1,
+        "The first non-empty session was not persisted.",
+      );
       view.send({ type: "newConversation" });
       await waitFor(
         () =>
-          latestState()?.sessions.length === 2 &&
+          latestState()?.sessions.length === 1 &&
           latestState()?.currentSessionId !== firstSessionId &&
           latestState()?.chatConversation.length === 0,
-        "Starting a new conversation did not preserve the previous session.",
+        `Starting a new conversation did not preserve the previous session: ${JSON.stringify(latestState())}; events=${view.messages
+          .slice(-5)
+          .map((message) =>
+            typeof message === "object" && message !== null && "type" in message
+              ? String(message.type)
+              : "unknown",
+          )
+          .join(",")}`,
       );
       const secondSessionId = latestState()?.currentSessionId;
       assert.ok(secondSessionId);
       await runChat("session-chat-2", "Second conversation", "Reply 2");
+      await waitFor(
+        () => latestState()?.sessions.length === 2,
+        "The second non-empty session was not persisted.",
+      );
 
       view.send({ type: "switchSession", sessionId: firstSessionId });
       await waitFor(
@@ -422,9 +1260,43 @@ suite("Extension Test Suite", function () {
         "The active session request could not be stopped.",
       );
       assert.strictEqual(activeRequestAborted, true);
+
+      await provider.deactivate();
+      const { provider: restartedProvider } = await createTestProvider(storagePath);
+      const reopened = createMockView();
+      try {
+        restartedProvider.resolveWebviewView(reopened.view);
+        reopened.send({ type: "webviewReady" });
+        const restoredState = (): SessionState | undefined => {
+          const message = [...reopened.messages].reverse().find((item) =>
+            isMessageType(item, "stateSync"),
+          ) as { state?: SessionState } | undefined;
+          return message?.state;
+        };
+        await waitFor(
+          () =>
+            restoredState()?.currentSessionId === secondSessionId &&
+            restoredState()?.sessions.length === 2,
+          "The last persisted session was not restored after provider restart.",
+        );
+        assert.ok(
+          restoredState()?.chatConversation.some(
+            (message) => message.content === "Keep running",
+          ),
+        );
+        assert.ok(
+          restoredState()?.chatConversation.some(
+            (message) => message.content === "still running",
+          ),
+        );
+        assert.strictEqual(chatCalls, 3, "Restoration must not replay inference.");
+      } finally {
+        await restartedProvider.deactivate();
+      }
     } finally {
-      provider.dispose();
+      await provider.deactivate();
       globalThis.fetch = originalFetch;
+      await rm(storagePath, { recursive: true, force: true });
     }
   });
 
@@ -478,9 +1350,7 @@ suite("Extension Test Suite", function () {
       });
     };
 
-    const provider = new ChatViewProvider(
-      vscode.Uri.file(path.resolve(__dirname, "../..")),
-    );
+    const { provider, storagePath } = await createTestProvider();
     const first = createMockView();
     try {
       provider.resolveWebviewView(first.view);
@@ -541,8 +1411,9 @@ suite("Extension Test Suite", function () {
         "The cancelled request did not reach a terminal state.",
       );
     } finally {
-      provider.dispose();
+      await provider.deactivate();
       globalThis.fetch = originalFetch;
+      await rm(storagePath, { recursive: true, force: true });
     }
   });
 
@@ -596,9 +1467,7 @@ suite("Extension Test Suite", function () {
       return reply;
     };
 
-    const provider = new ChatViewProvider(
-      vscode.Uri.file(path.resolve(__dirname, "../..")),
-    );
+    const { provider, storagePath } = await createTestProvider();
     const first = createMockView((message) => isMessageType(message, "toolApproval"));
     let releaseApplyEdit: () => void = () => undefined;
     let notifyApplyEditStarted: () => void = () => undefined;
@@ -704,7 +1573,7 @@ suite("Extension Test Suite", function () {
       );
     } finally {
       releaseApplyEdit();
-      provider.dispose();
+      await provider.deactivate();
       globalThis.fetch = originalFetch;
       Object.defineProperty(vscode.workspace, "applyEdit", {
         configurable: true,
@@ -720,6 +1589,7 @@ suite("Extension Test Suite", function () {
         })),
       );
       await rm(root, { recursive: true, force: true });
+      await rm(storagePath, { recursive: true, force: true });
     }
   });
 

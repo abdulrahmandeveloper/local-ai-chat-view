@@ -36,6 +36,17 @@
           "icon": "resources/chat.svg"
         }
       ]
+    },
+    "configuration": {
+      "title": "Local AI Chat View",
+      "properties": {
+        "localAI.sessions.storagePath": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Absolute local directory for Local AI Chat View sessions. Empty uses VS Code global storage."
+        }
+      }
     }
   },
   "scripts": {

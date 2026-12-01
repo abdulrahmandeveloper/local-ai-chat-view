@@ -15,11 +15,22 @@ import {
   InferenceMetrics,
   InspectorSnapshot,
   PendingToolApproval,
+  SessionStorageInfo,
+  SessionStorageOperationState,
   WebviewRequest,
   WebviewStateSnapshot,
 } from "./types";
 import { createIcon } from "./icons";
 import { renderMarkdown } from "./markdown";
+import {
+  createSessionStorageDraft,
+  sessionStorageDraftNeedsApply,
+  SessionStorageDraft,
+  SessionStorageMode,
+  synchronizeSessionStorageDraft,
+  updateSessionStorageMode,
+  updateSessionStoragePath,
+} from "./sessionStorageDraft";
 
 type ChatMode = "chat" | "agent";
 
@@ -59,7 +70,21 @@ let activeInspector: InspectorSnapshot | undefined;
 let activeInspectorRequestId: string | null = null;
 let streamRenderFrame: number | null = null;
 let sessions: ChatSessionSummary[] = [];
+let allSessions: ChatSessionSummary[] = [];
 let currentSessionId = "";
+let sessionReadOnly = false;
+let sessionStorageAvailable = false;
+let activeSessionStorage: SessionStorageInfo = {
+  path: "",
+  isDefault: true,
+  available: false,
+};
+let sessionStorageDraft: SessionStorageDraft =
+  createSessionStorageDraft(activeSessionStorage);
+let storageOperationPending = false;
+let sessionSearchQuery = "";
+let renamingSessionId: string | null = null;
+let sessionSearchTimer: ReturnType<typeof setTimeout> | undefined;
 
 const chatForm = requiredElement<HTMLFormElement>("chat-form");
 const messageInput = requiredElement<HTMLTextAreaElement>("message-input");
@@ -78,11 +103,27 @@ const sessionsClose = requiredElement<HTMLButtonElement>("sessions-close");
 const sessionNewButton =
   requiredElement<HTMLButtonElement>("session-new-button");
 const sessionList = requiredElement<HTMLUListElement>("session-list");
+const sessionSearch = requiredElement<HTMLInputElement>("session-search");
+const sessionEmpty = requiredElement<HTMLParagraphElement>("session-empty");
+const sessionReadOnlyBanner =
+  requiredElement<HTMLParagraphElement>("session-read-only");
+const sessionRenameDialog =
+  requiredElement<HTMLDialogElement>("session-rename-dialog");
+const sessionRenameInput =
+  requiredElement<HTMLInputElement>("session-rename-input");
 const settingsToggle = requiredElement<HTMLButtonElement>("settings-toggle");
 const inspectorToggle = requiredElement<HTMLButtonElement>("inspector-toggle");
 const settingsPanel = requiredElement<HTMLDetailsElement>("settings-panel");
 const inspectorPanel = requiredElement<HTMLDetailsElement>("inspector");
 const settingsClose = requiredElement<HTMLButtonElement>("settings-close");
+const settingsInferenceTab =
+  requiredElement<HTMLButtonElement>("settings-tab-inference");
+const settingsStorageTab =
+  requiredElement<HTMLButtonElement>("settings-tab-storage");
+const settingsInferencePanel =
+  requiredElement<HTMLElement>("settings-inference");
+const settingsStoragePanel =
+  requiredElement<HTMLElement>("settings-storage");
 const inspectorClose = requiredElement<HTMLButtonElement>("inspector-close");
 const connectionStatus =
   requiredElement<HTMLDivElement>("connection-status");
@@ -102,6 +143,23 @@ const reasoningEffort =
 const systemPrompt = requiredElement<HTMLTextAreaElement>("system-prompt");
 const historyEnabled =
   requiredElement<HTMLInputElement>("history-enabled");
+const storageModeDefault =
+  requiredElement<HTMLInputElement>("storage-mode-default");
+const storageModeCustom =
+  requiredElement<HTMLInputElement>("storage-mode-custom");
+const storageCustomFields =
+  requiredElement<HTMLDivElement>("storage-custom-fields");
+const storageCurrent = requiredElement<HTMLElement>("storage-current");
+const storageAvailability =
+  requiredElement<HTMLParagraphElement>("storage-availability");
+const storageStatus = requiredElement<HTMLParagraphElement>("storage-status");
+const storagePath = requiredElement<HTMLInputElement>("storage-path");
+const storageBrowse = requiredElement<HTMLButtonElement>("storage-browse");
+const storageChange = requiredElement<HTMLButtonElement>("storage-change");
+const storageOpen = requiredElement<HTMLButtonElement>("storage-open");
+const storageReset = requiredElement<HTMLButtonElement>("storage-reset");
+const storageOperationStatus =
+  requiredElement<HTMLDivElement>("storage-operation-status");
 const inspectorContent =
   requiredElement<HTMLPreElement>("inspector-content");
 const inspectorMetrics =
@@ -168,6 +226,7 @@ function requiredSvgElement(id: string): SVGSVGElement {
 }
 
 function saveState(): void {
+  if (sessionReadOnly) {return;}
   const preferences: ChatPreferences = {
     ...(state.selectedModel ? { selectedModel: state.selectedModel } : {}),
     mode: state.mode,
@@ -190,6 +249,8 @@ function saveState(): void {
 function setStatus(nextStatus: ChatStatus, message?: string): void {
   status = nextStatus;
   connectionStatus.className = `status status--${nextStatus}`;
+  if (message) {connectionStatus.title = message;}
+  else {connectionStatus.removeAttribute("title");}
   const labels: Record<ChatStatus, string> = {
     connecting: "Connecting to Ollama...",
     disconnected: "Ollama is not available",
@@ -203,16 +264,54 @@ function setStatus(nextStatus: ChatStatus, message?: string): void {
   updateControls();
 }
 
+function showSessionError(message: string): void {
+  connectionStatus.className = "status status--error";
+  connectionStatus.textContent = message;
+  connectionStatus.title = message;
+  updateControls();
+}
+
 function updateControls(): void {
   const generating = activeRequestId !== null;
+  const requestBusy = generating || status === "generating";
+  const readOnly = sessionReadOnly || !sessionStorageAvailable;
   const hasModel = models.some((model) => model.name === modelSelect.value);
-  modelSelect.disabled = generating;
-  modeSelect.disabled = generating;
-  refreshButton.disabled = generating;
+  messageInput.disabled = readOnly;
+  modelSelect.disabled = requestBusy || readOnly;
+  modeSelect.disabled = requestBusy || readOnly;
+  refreshButton.disabled = requestBusy || readOnly;
+  contextLength.disabled = requestBusy || readOnly;
+  temperatureInput.disabled = requestBusy || readOnly;
+  maxOutput.disabled = requestBusy || readOnly;
+  maxIterations.disabled = requestBusy || readOnly;
+  reasoningEffort.disabled = requestBusy || readOnly;
+  systemPrompt.disabled = requestBusy || readOnly;
+  historyEnabled.disabled = requestBusy || readOnly;
+  const storageBusy = generating || storageOperationPending;
+  const draftMode = sessionStorageDraft.mode;
+  storageChange.disabled =
+    storageBusy ||
+    !sessionStorageDraftNeedsApply(sessionStorageDraft, activeSessionStorage);
+  storageChange.textContent =
+    !activeSessionStorage.available &&
+    draftMode === (activeSessionStorage.isDefault ? "default" : "custom") &&
+    (draftMode === "default" ||
+      sessionStorageDraft.customPath.trim() === activeSessionStorage.path)
+      ? "Retry Storage"
+      : "Apply Storage Changes";
+  storageReset.disabled = storageBusy || draftMode === "default";
+  storageOpen.disabled = storageBusy || !activeSessionStorage.available;
+  storageBrowse.disabled = storageBusy || draftMode !== "custom";
+  storagePath.disabled = storageBusy || draftMode !== "custom";
+  storageModeDefault.disabled = storageBusy;
+  storageModeCustom.disabled = storageBusy;
+  storageOperationStatus.setAttribute("aria-busy", String(storageOperationPending));
+  sessionReadOnlyBanner.hidden = !readOnly;
   iterationsSetting.hidden = modeSelect.value !== "agent";
   sendButton.disabled = generating
     ? false
-    : status !== "ready" ||
+    : readOnly ||
+      status !== "ready" ||
       !hasModel ||
       messageInput.value.trim().length === 0;
   const sendLabel = generating
@@ -231,36 +330,217 @@ function updateControls(): void {
   sendButton.classList.toggle("send-button--stop", generating);
   sendButton.title = sendLabel;
   sendButton.setAttribute("aria-label", sendLabel);
+  newConversationButton.disabled = requestBusy;
+  sessionNewButton.disabled = requestBusy;
   renderSessions();
+}
+
+function renderSessionStorageDraft(): void {
+  storageModeDefault.checked = sessionStorageDraft.mode === "default";
+  storageModeCustom.checked = sessionStorageDraft.mode === "custom";
+  if (storagePath.value !== sessionStorageDraft.customPath) {
+    storagePath.value = sessionStorageDraft.customPath;
+  }
+  storageCustomFields.hidden = sessionStorageDraft.mode !== "custom";
+  updateControls();
+}
+
+function renderSessionStorage(info: SessionStorageInfo): void {
+  activeSessionStorage = info;
+  sessionStorageAvailable = info.available;
+  sessionStorageDraft = synchronizeSessionStorageDraft(sessionStorageDraft, info);
+  storageCurrent.textContent = info.path;
+  storageCurrent.title = info.path;
+  storageAvailability.textContent = info.available ? "Available" : "Unavailable";
+  storageAvailability.classList.toggle(
+    "storage-availability--error",
+    !info.available,
+  );
+  storageStatus.textContent = info.available
+    ? info.isDefault
+      ? "Using VS Code global storage."
+      : "Using a custom local directory."
+    : info.error
+      ? `Storage unavailable: ${info.error}`
+      : "Storage is unavailable. Retry after the directory or partition is available.";
+  storageStatus.classList.toggle("session-storage__status--error", !info.available);
+  renderSessionStorageDraft();
+}
+
+function renderStorageOperation(
+  state: SessionStorageOperationState,
+  message?: string,
+  info?: SessionStorageInfo,
+): void {
+  storageOperationPending = state === "started" || state === "progress";
+  storageOperationStatus.hidden = !message && state !== "started";
+  storageOperationStatus.textContent =
+    message ??
+    (state === "started" ? "Applying storage changes…" : "");
+  storageOperationStatus.className = "storage-operation-status";
+  if (state === "failed") {
+    storageOperationStatus.classList.add("storage-operation-status--error");
+  } else if (state === "succeeded") {
+    storageOperationStatus.classList.add("storage-operation-status--success");
+  }
+  if (state === "succeeded" && info) {
+    activeSessionStorage = info;
+    sessionStorageAvailable = info.available;
+    sessionStorageDraft = createSessionStorageDraft(info);
+    renderSessionStorage(info);
+  } else {
+    renderSessionStorageDraft();
+  }
 }
 
 function renderSessions(): void {
   sessionList.replaceChildren();
-  for (const session of sessions) {
-    const item = document.createElement("li");
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "session-entry";
-    button.textContent = session.title;
-    button.title = `${session.title} · ${new Date(session.updatedAt).toLocaleString()}`;
-    button.disabled =
-      activeRequestId !== null ||
-      session.id === currentSessionId;
-    if (session.id === currentSessionId) {
-      button.classList.add("session-entry--current");
-      button.setAttribute("aria-current", "page");
-    }
-    button.addEventListener("click", () => {
-      if (activeRequestId) {return;}
-      vscode.postMessage({
-        type: "switchSession",
-        sessionId: session.id,
-      } satisfies WebviewRequest);
-      setAuxiliaryPanel(sessionsPanel, sessionsToggle, false);
-    });
-    item.append(button);
-    sessionList.append(item);
+  const query = sessionSearchQuery.trim().toLocaleLowerCase();
+  const filtered = allSessions.filter((session) =>
+    session.title.toLocaleLowerCase().includes(query),
+  );
+  sessionEmpty.hidden = filtered.length > 0;
+  sessionEmpty.textContent = allSessions.length === 0 && !query
+    ? "No conversations yet."
+    : "No conversations match your search.";
+  const groups = new Map<string, ChatSessionSummary[]>();
+  const groupOrder = ["Today", "Yesterday", "Previous 7 days", "Older"];
+  for (const session of filtered) {
+    const group = sessionDateGroup(session.updatedAt);
+    const entries = groups.get(group) ?? [];
+    entries.push(session);
+    groups.set(group, entries);
   }
+  for (const group of groupOrder) {
+    const entries = groups.get(group);
+    if (!entries || entries.length === 0) {continue;}
+    const headingItem = document.createElement("li");
+    const heading = document.createElement("h3");
+    heading.className = "session-group-heading";
+    heading.textContent = group;
+    headingItem.append(heading);
+    sessionList.append(headingItem);
+    for (const session of entries) {
+      const item = document.createElement("li");
+      item.className = "session-row";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "session-entry";
+      button.title = `${session.title} · ${new Date(session.updatedAt).toLocaleString()}`;
+      button.disabled =
+        activeRequestId !== null ||
+        status === "generating" ||
+        session.id === currentSessionId;
+      if (session.id === currentSessionId) {
+        button.classList.add("session-entry--current");
+        button.setAttribute("aria-current", "page");
+      }
+
+      const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      icon.setAttribute("viewBox", "0 0 24 24");
+      icon.setAttribute("aria-hidden", "true");
+      icon.classList.add("session-entry__icon");
+      const iconPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      iconPath.setAttribute("d", "M4 5h16v14H4zM8 9h8M8 13h5");
+      icon.append(iconPath);
+
+      const body = document.createElement("span");
+      body.className = "session-entry__body";
+      const title = document.createElement("span");
+      title.className = "session-entry__title";
+      title.textContent = session.title;
+      const meta = document.createElement("span");
+      meta.className = "session-entry__meta";
+      const time = document.createElement("time");
+      time.className = "session-entry__time";
+      time.dateTime = new Date(session.updatedAt).toISOString();
+      time.textContent = new Date(session.updatedAt).toLocaleDateString(undefined, {
+        month: "short",
+        day: "numeric",
+      });
+      meta.append(time);
+      if (session.readOnly) {
+        const readonly = document.createElement("span");
+        readonly.className = "session-entry__readonly";
+        readonly.textContent = "Read-only";
+        meta.append(readonly);
+      }
+      body.append(title, meta);
+      button.append(icon, body);
+      button.addEventListener("click", () => {
+        if (activeRequestId) {return;}
+        vscode.postMessage({
+          type: "switchSession",
+          sessionId: session.id,
+        } satisfies WebviewRequest);
+        setAuxiliaryPanel(sessionsPanel, sessionsToggle, false);
+      });
+      item.append(button, createSessionMenu(session));
+      sessionList.append(item);
+    }
+  }
+}
+
+function sessionDateGroup(updatedAt: number): string {
+  const date = new Date(updatedAt);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const sessionDay = new Date(date);
+  sessionDay.setHours(0, 0, 0, 0);
+  const daysAgo = Math.floor((today.getTime() - sessionDay.getTime()) / 86_400_000);
+  if (daysAgo <= 0) {return "Today";}
+  if (daysAgo === 1) {return "Yesterday";}
+  if (daysAgo < 7) {return "Previous 7 days";}
+  return "Older";
+}
+
+function createSessionMenu(session: ChatSessionSummary): HTMLDetailsElement {
+  const menu = document.createElement("details");
+  menu.className = "session-menu";
+  const summary = document.createElement("summary");
+  summary.title = "Session actions";
+  summary.setAttribute("aria-label", `Actions for ${session.title}`);
+  const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  icon.setAttribute("viewBox", "0 0 24 24");
+  icon.setAttribute("aria-hidden", "true");
+  for (const x of [5, 12, 19]) {
+    const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    dot.setAttribute("cx", String(x));
+    dot.setAttribute("cy", "12");
+    dot.setAttribute("r", "1");
+    icon.append(dot);
+  }
+  summary.append(icon);
+  const actions = document.createElement("div");
+  actions.className = "session-menu__items";
+  const rename = document.createElement("button");
+  rename.type = "button";
+  rename.textContent = "Rename";
+  rename.disabled = Boolean(session.readOnly);
+  rename.addEventListener("click", () => {
+    menu.open = false;
+    renamingSessionId = session.id;
+    sessionRenameInput.value = session.title;
+    sessionRenameDialog.showModal();
+    sessionRenameInput.focus();
+    sessionRenameInput.select();
+  });
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.textContent = "Delete";
+  remove.disabled = Boolean(session.readOnly) ||
+    (session.id === currentSessionId &&
+      (activeRequestId !== null || status === "generating"));
+  remove.addEventListener("click", () => {
+    menu.open = false;
+    vscode.postMessage({
+      type: "deleteSession",
+      sessionId: session.id,
+    } satisfies WebviewRequest);
+  });
+  actions.append(rename, remove);
+  menu.append(summary, actions);
+  return menu;
 }
 
 function requestNewSession(): void {
@@ -275,6 +555,16 @@ function setAuxiliaryPanel(
 ): void {
   panel.open = open;
   toggle.setAttribute("aria-expanded", String(open));
+}
+
+function selectSettingsTab(tab: "inference" | "storage"): void {
+  const inferenceSelected = tab === "inference";
+  settingsInferenceTab.setAttribute("aria-selected", String(inferenceSelected));
+  settingsInferenceTab.tabIndex = inferenceSelected ? 0 : -1;
+  settingsInferencePanel.hidden = !inferenceSelected;
+  settingsStorageTab.setAttribute("aria-selected", String(!inferenceSelected));
+  settingsStorageTab.tabIndex = inferenceSelected ? -1 : 0;
+  settingsStoragePanel.hidden = inferenceSelected;
 }
 
 function resizeMessageInput(): void {
@@ -454,12 +744,36 @@ function isExtensionResponse(value: unknown): value is ExtensionResponse {
   if (!isRecord(value) || typeof value.type !== "string") {return false;}
   switch (value.type) {
     case "stateSync":
+    case "sessionLoaded":
       return isWebviewStateSnapshot(value.state);
     case "sessions":
       return (
         typeof value.currentSessionId === "string" &&
         Array.isArray(value.sessions) &&
         value.sessions.every(isSessionSummary)
+      );
+    case "sessionsUpdated":
+      return (
+        typeof value.currentSessionId === "string" &&
+        typeof value.query === "string" &&
+        Array.isArray(value.sessions) &&
+        value.sessions.every(isSessionSummary)
+      );
+    case "sessionError":
+      return typeof value.message === "string";
+    case "sessionStorageInfo":
+      return isSessionStorageInfo(value.info);
+    case "sessionStoragePathSelected":
+      return typeof value.path === "string";
+    case "sessionStorageOperation":
+      return (
+        (value.state === "started" ||
+          value.state === "progress" ||
+          value.state === "succeeded" ||
+          value.state === "failed" ||
+          value.state === "cancelled") &&
+        (value.message === undefined || typeof value.message === "string") &&
+        (value.info === undefined || isSessionStorageInfo(value.info))
       );
     case "inspectorUpdate":
       return (
@@ -543,7 +857,30 @@ function isSessionSummary(value: unknown): value is ChatSessionSummary {
     typeof value.id === "string" &&
     typeof value.title === "string" &&
     typeof value.createdAt === "number" &&
-    typeof value.updatedAt === "number"
+    typeof value.updatedAt === "number" &&
+    (value.readOnly === undefined || typeof value.readOnly === "boolean")
+  );
+}
+
+function isSessionStorageInfo(value: unknown): value is SessionStorageInfo {
+  return (
+    isRecord(value) &&
+    typeof value.path === "string" &&
+    typeof value.isDefault === "boolean" &&
+    typeof value.available === "boolean" &&
+    (value.error === undefined || typeof value.error === "string")
+  );
+}
+
+function isSessionExecutionStatus(value: unknown): boolean {
+  return (
+    value === "idle" ||
+    value === "running" ||
+    value === "awaiting-approval" ||
+    value === "completed" ||
+    value === "cancelled" ||
+    value === "failed" ||
+    value === "interrupted"
   );
 }
 
@@ -563,6 +900,10 @@ function isWebviewStateSnapshot(value: unknown): value is WebviewStateSnapshot {
     Array.isArray(value.sessions) &&
     value.sessions.every(isSessionSummary) &&
     typeof value.currentSessionId === "string" &&
+    isSessionStorageInfo(value.sessionStorage) &&
+    typeof value.sessionReadOnly === "boolean" &&
+    isSessionExecutionStatus(value.executionStatus) &&
+    (value.lastInspector === undefined || isInspectorSnapshot(value.lastInspector)) &&
     Array.isArray(value.models) &&
     Array.isArray(value.chatConversation) &&
     value.chatConversation.every(
@@ -614,6 +955,7 @@ function updateExecutionState(phase: InspectorSnapshot["phase"]): void {
     completed: "Completed",
     cancelled: "Cancelled",
     failed: "Failed",
+    interrupted: "Interrupted",
   };
   executionState.textContent = labels[phase] ?? "Idle";
   executionState.dataset.phase = phase;
@@ -733,7 +1075,10 @@ function renderApproval(approval: PendingToolApproval | undefined): void {
 function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
   cancelStreamRender();
   sessions = snapshot.sessions;
+  allSessions = snapshot.sessions;
   currentSessionId = snapshot.currentSessionId;
+  sessionReadOnly = snapshot.sessionReadOnly;
+  renderSessionStorage(snapshot.sessionStorage);
   state = {
     ...snapshot.preferences,
     chatConversation: snapshot.chatConversation,
@@ -768,18 +1113,17 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
   latestUserItem = null;
   latestAssistantItem = null;
   latestAssistantCopyButton = null;
-  for (const message of state.chatConversation) {
-    if (message.role !== "system") {
-      appendMessage(message.role, message.content, message.thinking);
-    }
-  }
-  for (const message of state.agentConversation) {
+  const messages = [
+    ...state.chatConversation.map((message) => ({ ...message, mode: "chat" as const })),
+    ...state.agentConversation.map((message) => ({ ...message, mode: "agent" as const })),
+  ].sort((left, right) => (left.timestamp ?? 0) - (right.timestamp ?? 0));
+  for (const message of messages) {
     if (message.role === "system") {continue;}
     appendMessage(
       message.role === "tool" ? "tool" : message.role,
       message.content,
       message.thinking,
-      message.name,
+      message.role === "tool" ? message.name : undefined,
     );
   }
 
@@ -796,17 +1140,45 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
   }
   if (execution) {
     renderInspector(execution.inspector);
+  } else if (snapshot.lastInspector) {
+    activeInspector = undefined;
+    inspectorContent.textContent = "The exact request payload was not persisted.";
+    renderInspector(snapshot.lastInspector);
+  } else if (snapshot.executionStatus === "running" ||
+    snapshot.executionStatus === "awaiting-approval") {
+    activeInspector = undefined;
+    inspectorContent.textContent = "The previous execution was active in another window.";
+    inspectorMetrics.textContent = "Metrics unavailable until this session becomes writable.";
+    inspectorTimeline.textContent = "Execution is active in another VS Code window.";
+    updateExecutionState(
+      snapshot.executionStatus === "awaiting-approval"
+        ? "awaiting-approval"
+        : "processing-request",
+    );
   } else {
     activeInspector = undefined;
     inspectorContent.textContent = "No request submitted yet.";
     inspectorMetrics.textContent = "No request metrics yet.";
     inspectorTimeline.textContent = "No execution events yet.";
-    updateExecutionState("idle");
+    updateExecutionState(
+      snapshot.executionStatus === "interrupted"
+        ? "interrupted"
+        : snapshot.executionStatus === "completed" ||
+            snapshot.executionStatus === "cancelled" ||
+            snapshot.executionStatus === "failed"
+          ? snapshot.executionStatus
+          : "idle",
+    );
   }
   agentStatus.hidden = !activeRequestId || activeMode !== "agent";
   placeExecutionStatus();
   renderApproval(snapshot.pendingApproval);
-  setStatus(snapshot.status);
+  if (snapshot.sessionStorage.available) {
+    setStatus(snapshot.status);
+  } else {
+    setStatus("error", snapshot.sessionStorage.error ?? "Session storage is unavailable.");
+  }
+  renderSessions();
   scrollToLatest();
 }
 
@@ -814,12 +1186,27 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
   const data = event.data;
   if (!isExtensionResponse(data)) {return;}
 
-  if (data.type === "stateSync") {
+  if (data.type === "stateSync" || data.type === "sessionLoaded") {
     applyStateSnapshot(data.state);
-  } else if (data.type === "sessions") {
-    sessions = data.sessions;
+  } else if (data.type === "sessionStorageInfo") {
+    renderSessionStorage(data.info);
+  } else if (data.type === "sessionStoragePathSelected") {
+    sessionStorageDraft = updateSessionStoragePath(sessionStorageDraft, data.path);
+    renderSessionStorageDraft();
+  } else if (data.type === "sessionStorageOperation") {
+    renderStorageOperation(data.state, data.message, data.info);
+  } else if (data.type === "sessions" || data.type === "sessionsUpdated") {
+    if (data.type === "sessions") {
+      sessions = data.sessions;
+      allSessions = data.sessions;
+    } else {
+      if (data.query === sessionSearchQuery) {sessions = data.sessions;}
+      if (data.query === "") {allSessions = data.sessions;}
+    }
     currentSessionId = data.currentSessionId;
     renderSessions();
+  } else if (data.type === "sessionError") {
+    showSessionError(data.message);
   } else if (data.type === "inspectorUpdate") {
     if (data.requestId === activeInspectorRequestId) {
       renderInspector(data.inspector, true);
@@ -1014,8 +1401,55 @@ sessionsToggle.addEventListener("click", () => {
   if (open) {
     setAuxiliaryPanel(settingsPanel, settingsToggle, false);
     setAuxiliaryPanel(inspectorPanel, inspectorToggle, false);
+    vscode.postMessage({ type: "listSessions" } satisfies WebviewRequest);
   }
 });
+
+sessionSearch.addEventListener("input", () => {
+  sessionSearchQuery = sessionSearch.value;
+  renderSessions();
+  if (sessionSearchTimer) {clearTimeout(sessionSearchTimer);}
+  sessionSearchTimer = setTimeout(() => {
+    sessionSearchTimer = undefined;
+    vscode.postMessage({
+      type: "searchSessions",
+      query: sessionSearchQuery,
+    } satisfies WebviewRequest);
+  }, 180);
+});
+
+sessionRenameDialog.addEventListener("close", () => {
+  const sessionId = renamingSessionId;
+  renamingSessionId = null;
+  const title = sessionRenameInput.value.trim();
+  if (
+    sessionRenameDialog.returnValue === "rename" &&
+    sessionId &&
+    title.length > 0 &&
+    title.length <= 80
+  ) {
+    vscode.postMessage({
+      type: "renameSession",
+      sessionId,
+      title,
+    } satisfies WebviewRequest);
+  }
+});
+
+settingsInferenceTab.addEventListener("click", () => selectSettingsTab("inference"));
+settingsStorageTab.addEventListener("click", () => selectSettingsTab("storage"));
+for (const [tab, name] of [
+  [settingsInferenceTab, "inference"],
+  [settingsStorageTab, "storage"],
+] as const) {
+  tab.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {return;}
+    event.preventDefault();
+    const next = name === "inference" ? "storage" : "inference";
+    selectSettingsTab(next);
+    (next === "inference" ? settingsInferenceTab : settingsStorageTab).focus();
+  });
+}
 
 settingsToggle.addEventListener("click", () => {
   const open = !settingsPanel.open;
@@ -1105,6 +1539,36 @@ historyEnabled.addEventListener("change", () => {
   saveState();
 });
 
+storageModeDefault.addEventListener("change", () => {
+  sessionStorageDraft = updateSessionStorageMode(sessionStorageDraft, "default");
+  renderSessionStorageDraft();
+});
+storageModeCustom.addEventListener("change", () => {
+  sessionStorageDraft = updateSessionStorageMode(sessionStorageDraft, "custom");
+  renderSessionStorageDraft();
+});
+storagePath.addEventListener("input", () => {
+  sessionStorageDraft = updateSessionStoragePath(sessionStorageDraft, storagePath.value);
+  renderSessionStorageDraft();
+});
+storageBrowse.addEventListener("click", () => {
+  vscode.postMessage({ type: "browseSessionStorage" } satisfies WebviewRequest);
+});
+storageChange.addEventListener("click", () => {
+  vscode.postMessage({
+    type: "changeSessionStorage",
+    isDefault: sessionStorageDraft.mode === "default",
+    path: sessionStorageDraft.customPath,
+  } satisfies WebviewRequest);
+});
+storageOpen.addEventListener("click", () => {
+  vscode.postMessage({ type: "openSessionStorage" } satisfies WebviewRequest);
+});
+storageReset.addEventListener("click", () => {
+  sessionStorageDraft = updateSessionStorageMode(sessionStorageDraft, "default");
+  renderSessionStorageDraft();
+});
+
 chatForm.addEventListener("submit", (event) => {
   event.preventDefault();
   if (activeRequestId) {return;}
@@ -1139,14 +1603,7 @@ chatForm.addEventListener("submit", (event) => {
     if (state.systemPrompt.trim()) {
       messages.push({ role: "system", content: state.systemPrompt.trim() });
     }
-    messages.push(
-      ...(state.historyEnabled
-        ? state.chatConversation.map((message) => ({
-            role: message.role,
-            content: message.content,
-          }))
-        : [{ role: "user" as const, content: text }]),
-    );
+    messages.push({ role: "user", content: text });
     const payload: ChatPayload = {
       model: modelSelect.value,
       messages,
@@ -1177,11 +1634,7 @@ chatForm.addEventListener("submit", (event) => {
     if (state.systemPrompt.trim()) {
       messages.push({ role: "system", content: state.systemPrompt.trim() });
     }
-    messages.push(
-      ...(state.historyEnabled
-        ? state.agentConversation
-        : [{ role: "user" as const, content: text }]),
-    );
+    messages.push({ role: "user", content: text });
     const payload: AgentPayload = {
       model: modelSelect.value,
       messages,
@@ -1209,4 +1662,4 @@ chatForm.addEventListener("submit", (event) => {
   }
 });
 
-vscode.postMessage({ type: "getModels" } satisfies WebviewRequest);
+vscode.postMessage({ type: "webviewReady" } satisfies WebviewRequest);

@@ -2,6 +2,10 @@ export interface ConversationMessage {
   role: "system" | "user" | "assistant";
   content: string;
   thinking?: string;
+  id?: string;
+  timestamp?: number;
+  model?: string;
+  executionStatus?: ExecutionPhase;
 }
 
 export interface ToolCall {
@@ -19,6 +23,10 @@ export interface AgentMessage {
   thinking?: string;
   tool_calls?: ToolCall[];
   name?: string;
+  id?: string;
+  timestamp?: number;
+  model?: string;
+  executionStatus?: ExecutionPhase;
 }
 
 export interface InferenceOptions {
@@ -104,7 +112,8 @@ export type ExecutionPhase =
   | "awaiting-approval"
   | "completed"
   | "cancelled"
-  | "failed";
+  | "failed"
+  | "interrupted";
 
 export interface InspectorEvent {
   id: number;
@@ -157,27 +166,84 @@ export interface ChatSessionSummary {
   title: string;
   createdAt: number;
   updatedAt: number;
+  readOnly?: boolean;
 }
+
+export type SessionExecutionStatus =
+  | "idle"
+  | "running"
+  | "awaiting-approval"
+  | "completed"
+  | "cancelled"
+  | "failed"
+  | "interrupted";
+
+export interface PersistedSession {
+  schemaVersion: 1;
+  revision: number;
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  titleIsCustom: boolean;
+  preferences: ChatPreferences;
+  chatConversation: ConversationMessage[];
+  agentConversation: AgentMessage[];
+  executionStatus: SessionExecutionStatus;
+  partialExecution?: {
+    mode: "chat" | "agent";
+    content: string;
+    thinking: string;
+  };
+  lastInspector?: InspectorSnapshot;
+  workspaceUri?: string;
+}
+
+export interface SessionStorageInfo {
+  path: string;
+  isDefault: boolean;
+  available: boolean;
+  error?: string;
+}
+
+export type SessionStorageOperationState =
+  | "started"
+  | "progress"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
 
 export interface WebviewStateSnapshot {
   preferences: ChatPreferences;
   models: Array<{ name: string; size: number; modifiedAt: string }>;
   sessions: ChatSessionSummary[];
   currentSessionId: string;
+  sessionStorage: SessionStorageInfo;
   status: ChatStatus;
   chatConversation: ConversationMessage[];
   agentConversation: AgentMessage[];
   activeExecution?: ActiveExecutionSnapshot;
   pendingApproval?: PendingToolApproval;
+  sessionReadOnly: boolean;
+  executionStatus: SessionExecutionStatus;
+  lastInspector?: InspectorSnapshot;
 }
 
 export type WebviewRequest =
   | { type: "webviewReady" }
   | { type: "updatePreferences"; preferences: ChatPreferences }
+  | { type: "getSessionStorageInfo" }
+  | { type: "browseSessionStorage" }
+  | { type: "openSessionStorage" }
+  | { type: "changeSessionStorage"; isDefault: boolean; path: string }
   | { type: "getModels" }
+  | { type: "listSessions" }
+  | { type: "searchSessions"; query: string }
   | { type: "chat"; requestId: string; payload: ChatPayload }
   | { type: "agent"; requestId: string; payload: AgentPayload }
   | { type: "switchSession"; sessionId: string }
+  | { type: "renameSession"; sessionId: string; title: string }
+  | { type: "deleteSession"; sessionId: string }
   | { type: "cancel"; requestId: string }
   | { type: "approveTool"; approvalId: string; approved: boolean }
   | { type: "newConversation" };
@@ -198,6 +264,22 @@ export type InspectorPayload =
 
 export type ExtensionResponse =
   | { type: "stateSync"; state: WebviewStateSnapshot }
+  | { type: "sessionStorageInfo"; info: SessionStorageInfo }
+  | { type: "sessionStoragePathSelected"; path: string }
+  | {
+      type: "sessionStorageOperation";
+      state: SessionStorageOperationState;
+      message?: string;
+      info?: SessionStorageInfo;
+    }
+  | {
+      type: "sessionsUpdated";
+      sessions: ChatSessionSummary[];
+      currentSessionId: string;
+      query: string;
+    }
+  | { type: "sessionLoaded"; state: WebviewStateSnapshot }
+  | { type: "sessionError"; message: string }
   | {
       type: "sessions";
       sessions: ChatSessionSummary[];

@@ -35,6 +35,9 @@
 					<button id="sessions-close" class="icon-button panel-close" type="button" title="Close sessions" aria-label="Close sessions">×</button>
 				</div>
 			</div>
+			<label class="visually-hidden" for="session-search">Search conversations</label>
+			<input id="session-search" class="session-search" type="search" placeholder="Search conversations" autocomplete="off">
+			<p id="session-empty" class="session-empty" hidden>No conversations yet.</p>
 			<ul id="session-list" class="session-list" aria-label="Conversation sessions"></ul>
 		</details>
 
@@ -44,35 +47,87 @@
 				<h2>Settings</h2>
 				<button id="settings-close" class="icon-button panel-close" type="button" title="Close settings" aria-label="Close settings">×</button>
 			</div>
-			<div class="settings-grid">
-				<label for="context-length">Context length
-					<input id="context-length" type="number" min="256" max="131072" step="256" value="4096">
-				</label>
-				<label for="temperature">Temperature
-					<input id="temperature" type="number" min="0" max="2" step="0.1" placeholder="Model default">
-				</label>
-				<label for="max-output">Maximum output tokens
-					<input id="max-output" type="number" min="1" max="131072" step="1" placeholder="Model default">
-				</label>
-				<label for="reasoning-effort">Reasoning effort
-					<select id="reasoning-effort">
-						<option value="">Model default</option>
-						<option value="low">Low</option>
-						<option value="medium">Medium</option>
-						<option value="high">High</option>
-					</select>
-				</label>
-				<label id="iterations-setting" for="max-iterations">Maximum agent iterations
-					<input id="max-iterations" type="number" min="1" max="16" step="1" value="8">
-				</label>
-				<label class="settings-wide" for="system-prompt">System prompt
-					<textarea id="system-prompt" rows="2" placeholder="Optional system prompt"></textarea>
-				</label>
-				<label class="settings-wide checkbox-label" for="history-enabled">
-					<input id="history-enabled" type="checkbox" checked>
-					Send previous conversation messages
-				</label>
+			<div class="settings-tabs" role="tablist" aria-label="Settings categories">
+				<button id="settings-tab-inference" class="settings-tab" type="button" role="tab" aria-selected="true" aria-controls="settings-inference" tabindex="0">Inference</button>
+				<button id="settings-tab-storage" class="settings-tab" type="button" role="tab" aria-selected="false" aria-controls="settings-storage" tabindex="-1">Storage</button>
 			</div>
+			<section id="settings-inference" class="settings-tab-panel" role="tabpanel" aria-labelledby="settings-tab-inference">
+				<section class="settings-section" aria-labelledby="model-settings-heading">
+					<h3 id="model-settings-heading">Model configuration</h3>
+					<div class="settings-grid">
+						<label for="context-length">Context length
+							<input id="context-length" type="number" min="256" max="131072" step="256" value="4096">
+							<span class="settings-description">Maximum context allocated to the model.</span>
+						</label>
+						<label for="temperature">Temperature
+							<input id="temperature" type="number" min="0" max="2" step="0.1" placeholder="Model default">
+						</label>
+						<label for="max-output">Maximum output tokens
+							<input id="max-output" type="number" min="1" max="131072" step="1" placeholder="Model default">
+						</label>
+						<label for="reasoning-effort">Reasoning effort
+							<select id="reasoning-effort">
+								<option value="">Model default</option>
+								<option value="low">Low</option>
+								<option value="medium">Medium</option>
+								<option value="high">High</option>
+							</select>
+						</label>
+					</div>
+				</section>
+				<section class="settings-section" aria-labelledby="conversation-settings-heading">
+					<h3 id="conversation-settings-heading">Conversation</h3>
+					<label for="system-prompt">System instructions
+						<textarea id="system-prompt" rows="3" placeholder="Optional system prompt"></textarea>
+					</label>
+					<label class="checkbox-label" for="history-enabled">
+						<input id="history-enabled" type="checkbox" checked>
+						Include conversation history
+					</label>
+				</section>
+				<section class="settings-section" aria-labelledby="agent-settings-heading">
+					<h3 id="agent-settings-heading">Agent</h3>
+					<label id="iterations-setting" for="max-iterations">Maximum agent iterations
+						<input id="max-iterations" type="number" min="1" max="16" step="1" value="8">
+					</label>
+				</section>
+			</section>
+			<section id="settings-storage" class="settings-tab-panel" role="tabpanel" aria-labelledby="settings-tab-storage" hidden>
+				<p class="settings-description storage-intro">Conversations are saved locally and shared across all workspaces.</p>
+				<fieldset class="storage-mode-group">
+					<legend>Storage location</legend>
+					<label class="storage-mode-option" for="storage-mode-default">
+						<input id="storage-mode-default" name="storage-mode" type="radio" value="default" checked>
+						Default VS Code storage
+					</label>
+					<label class="storage-mode-option" for="storage-mode-custom">
+						<input id="storage-mode-custom" name="storage-mode" type="radio" value="custom">
+						Custom directory
+					</label>
+				</fieldset>
+				<div id="storage-custom-fields" class="storage-custom-fields" hidden>
+					<label for="storage-path">Directory</label>
+					<div class="storage-path-row">
+						<input id="storage-path" type="text" autocomplete="off" spellcheck="false" placeholder="Choose an absolute local directory">
+						<button id="storage-browse" class="button button--secondary" type="button">Browse…</button>
+					</div>
+				</div>
+				<section class="storage-status-card" aria-labelledby="storage-status-heading">
+					<h3 id="storage-status-heading">Storage status</h3>
+					<p><span class="storage-status-label">Current active location</span><code id="storage-current" title="Current active storage location">Loading…</code></p>
+					<p id="storage-availability" class="storage-availability" role="status"></p>
+					<p id="storage-status" class="session-storage__status" role="status" aria-live="polite"></p>
+					<p class="storage-security-note">Local, unencrypted JSON storage</p>
+				</section>
+				<div id="storage-operation-status" class="storage-operation-status" role="status" aria-live="polite" hidden></div>
+				<div class="session-storage__actions">
+					<button id="storage-change" class="button button--primary" type="button" disabled>Apply Storage Changes</button>
+					<div class="session-storage__secondary-actions">
+						<button id="storage-open" class="button button--secondary" type="button">Open Storage Folder</button>
+						<button id="storage-reset" class="button button--secondary" type="button">Reset to Default</button>
+					</div>
+				</div>
+			</section>
 		</details>
 
 		<details id="inspector" class="auxiliary-panel inspector">
@@ -101,6 +156,9 @@
 				<span id="agent-status" role="status" hidden></span>
 			</li>
 		</ol>
+		<p id="session-read-only" class="session-read-only" hidden role="status">
+			This conversation is read-only while another VS Code window is editing it.
+		</p>
 
 		<form id="chat-form" class="composer">
 			<section id="approval-panel" class="approval" aria-live="polite" hidden>
@@ -166,6 +224,17 @@
 			</button>
 		</footer>
 	</main>
+	<dialog id="session-rename-dialog" class="session-dialog">
+		<form method="dialog">
+			<h2>Rename conversation</h2>
+			<label for="session-rename-input">Title</label>
+			<input id="session-rename-input" type="text" maxlength="80" required>
+			<div class="session-dialog__actions">
+				<button id="session-rename-cancel" class="button button--secondary" value="cancel">Cancel</button>
+				<button id="session-rename-confirm" class="button button--primary" value="rename">Rename</button>
+			</div>
+		</form>
+	</dialog>
 	<script nonce="{{nonce}}" src="{{scriptUri}}"></script>
 </body>
 </html>

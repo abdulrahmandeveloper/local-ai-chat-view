@@ -40,6 +40,23 @@ Operations use VS Code workspace APIs and do not save unsaved edits automaticall
 The agent loop defaults to 8 iterations (configurable from 1 to 16). No terminal
 execution, deletion, or external network tools are available.
 
+## Session storage
+
+By default, sessions are stored under VS Code's global storage directory. The
+application-scoped `localAI.sessions.storagePath` setting accepts an absolute
+local directory; it cannot be overridden by workspace settings. In Settings →
+Storage, Browse only updates the pending directory selection. **Apply Storage
+Changes** validates the directory and asks how to handle existing sessions
+before updating the global setting. The panel distinguishes the pending
+selection from the active location and reports unavailable storage without
+falling back to another directory.
+
+To use `/media/abdulrahman/Partition-D/local-ai-chat`, select **Custom directory**
+in **Settings → Storage**, enter or browse to that path, then apply and choose
+whether to move, copy, or leave existing sessions behind. Migration verifies
+copied session data before committing the setting, never overwrites matching
+sessions, and blocks writes while cross-window session locks are checked.
+
 ## Manual testing
 
 1. Start Ollama outside VS Code.
@@ -56,9 +73,14 @@ execution, deletion, or external network tools are available.
 10. Switch away while an approval is pending, return, and confirm the pending
     change is still waiting for an explicit decision.
 
-The inspector keeps a bounded in-memory timeline and does not write request
-contents to disk. Live token estimates are identified as estimates; final
-inference measurements come from Ollama response metadata when available.
+Sessions are stored locally as JSON under the configured directory or, by
+default, VS Code's global storage directory. Conversation transcripts, selected
+models, and per-session settings are retained between restarts; transcripts may
+contain source code or other sensitive text and are not encrypted. The persisted
+inspector history is bounded and keeps compact event summaries and metrics, not
+raw request payloads or streamed chunks.
+Inspector estimates are identified as estimates; final inference measurements
+come from Ollama response metadata when available.
 
 Stop Ollama and refresh models to test the disconnected state.
 
