@@ -1254,29 +1254,31 @@ suite("Extension Test Suite", function () {
       "latest question",
     ]);
 
+    const attachmentMessage = {
+      role: "user" as const,
+      content: "Review this source.",
+      attachments: [{
+        id: "1".repeat(32),
+        kind: "selection" as const,
+        name: "App.tsx",
+        mediaType: "text/plain",
+        sizeBytes: 1,
+        contentHash: "0".repeat(64),
+        storageRef: `attachments/${"2".repeat(32)}/${"1".repeat(32)}.bin`,
+        createdAt: 1,
+        estimatedContextCostTokens: 0,
+        workspaceRelativePath: `src/${"a".repeat(1900)}`,
+        startLine: 1,
+        endLine: 1,
+      }],
+    };
     assert.throws(
-      () => selectChatContext(
-        [{
-          role: "user",
-          content: "Review this source.",
-          attachments: [{
-            id: "1".repeat(32),
-            kind: "selection",
-            name: "App.tsx",
-            mediaType: "text/plain",
-            sizeBytes: 1,
-            contentHash: "0".repeat(64),
-            storageRef: `attachments/${"2".repeat(32)}/${"1".repeat(32)}.bin`,
-            createdAt: 1,
-            estimatedContextCostTokens: 0,
-            workspaceRelativePath: `src/${"a".repeat(1900)}`,
-            startLine: 1,
-            endLine: 1,
-          }],
-        }],
-        { num_ctx: 1024 },
-      ),
+      () => selectChatContext([attachmentMessage], { num_ctx: 1024 }),
       /latest message exceed the available model context/i,
+    );
+    assert.throws(
+      () => selectAgentContext([attachmentMessage], { num_ctx: 1024 }, "", []),
+      /latest Agent turn exceeds the available model context/i,
     );
 
     const toolHistory: AgentPayload["messages"] = [
@@ -2157,15 +2159,62 @@ suite("Extension Test Suite", function () {
       );
       assert.strictEqual(payloads.length, 2);
       assert.ok(Array.isArray(payloads[0].tools));
+      const toolResult = { role: "tool", name: "read_file", content: "1: workspace data" };
+      for (const payload of payloads) {
+        const messages = payload.messages as AgentPayload["messages"];
+        assert.deepStrictEqual(messages.filter((message) => message.role === "system"), [
+          { role: "system", content: AgentService.builtInSystemPrompt },
+        ]);
+      }
+      const continuation = payloads[1].messages as AgentPayload["messages"];
+      assert.deepStrictEqual(continuation.at(-1), toolResult);
       assert.ok(!("tools" in new OllamaService().createChatPayload(
         "test-model",
         [{ role: "user", content: "Hi" }],
         { numCtx: 4096 },
       )));
-      assert.ok(result.messages.some(
-        (message) => message.role === "tool" && message.content === "workspace data",
-      ));
+      assert.deepStrictEqual(result.messages.find((message) => message.role === "tool"), toolResult);
       assert.strictEqual(result.messages.at(-1)?.content, "I read the file.");
+    } finally {
+      globalThis.fetch = originalFetch;
+      await rm(workspace.root, { recursive: true, force: true });
+    }
+  });
+
+  test("Agent budgets compressed tool results and retains the original transcript", async () => {
+    const workspace = await createTemporaryWorkspace();
+    const originalFetch = globalThis.fetch;
+    const resultText = "Repeated tool output\n".repeat(1000);
+    const request = agentPayload();
+    request.messages.push(
+      { role: "assistant", content: "", tool_calls: [toolCall("read_file", { path: "readme.txt" })] },
+      { role: "tool", name: "read_file", content: resultText },
+    );
+    try {
+      globalThis.fetch = async (_input, init) => {
+        const payload = JSON.parse(String(init?.body)) as AgentPayload;
+        const toolResult = payload.messages.at(-1);
+        assert.strictEqual(toolResult?.role, "tool");
+        assert.strictEqual(toolResult?.name, "read_file");
+        assert.match(toolResult.content, /same line repeated 999 more times/);
+        return ollamaStream({
+          message: { role: "assistant", content: "Done." },
+          done: true,
+        });
+      };
+      const agent = new AgentService(new OllamaService(), new ToolRegistry(workspace.service));
+      const result = await agent.run(request, new AbortController().signal, {
+        onChunk: () => undefined,
+        onStatus: () => undefined,
+        onToolCall: () => undefined,
+        onToolExecution: () => undefined,
+        onObservation: () => undefined,
+        onApproval: async () => false,
+        onToolResult: () => undefined,
+        onRequest: () => undefined,
+        onHistory: () => undefined,
+      });
+      assert.strictEqual(result.messages.at(-2)?.content, resultText);
     } finally {
       globalThis.fetch = originalFetch;
       await rm(workspace.root, { recursive: true, force: true });
