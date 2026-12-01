@@ -1,16 +1,11 @@
-declare function acquireVsCodeApi(): {
-  postMessage(message: unknown): void;
-};
-
 import type { AgentMessage, PendingToolApproval } from "../agent/types/agent.types";
 import type { AttachmentReference, ModelCapabilities } from "../attachments/types/attachment.types";
 import type { ChatPayload } from "../integrations/ollama/types/payload.types";
 import type {
   AgentPayload,
   ChatRequestPayload,
-  WebviewRequest,
 } from "./shared/protocol/types/request.types";
-import { isExtensionResponse } from "./shared/protocol/validation/validateResponse";
+import { createWebviewBridge } from "./webview/bridge";
 import { isRecord } from "./shared/utilities/isRecord";
 import type {
   ActiveExecutionSnapshot,
@@ -40,7 +35,7 @@ import {
   updateSessionStoragePath,
 } from "./sessionStorageDraft";
 
-const vscode = acquireVsCodeApi();
+const bridge = createWebviewBridge();
 let state: ChatViewState = {
   mode: DEFAULT_CHAT_PREFERENCES.mode,
   chatConversation: [],
@@ -283,10 +278,10 @@ function saveState(): void {
     historyEnabled: state.historyEnabled,
     maxIterations: state.maxIterations,
   };
-  vscode.postMessage({
+  bridge.postMessage({
     type: "updatePreferences",
     preferences,
-  } satisfies WebviewRequest);
+  });
 }
 
 function setStatus(nextStatus: ChatStatus, message?: string): void {
@@ -597,10 +592,10 @@ function renderSessions(): void {
         if (activeRequestId) {
           return;
         }
-        vscode.postMessage({
+        bridge.postMessage({
           type: "switchSession",
           sessionId: session.id,
-        } satisfies WebviewRequest);
+        });
         setAuxiliaryPanel(sessionsPanel, sessionsToggle, false);
       });
       item.append(button, createSessionMenu(session));
@@ -673,10 +668,10 @@ function createSessionMenu(session: ChatSessionSummary): HTMLDetailsElement {
       (activeRequestId !== null || status === "generating"));
   remove.addEventListener("click", () => {
     menu.open = false;
-    vscode.postMessage({
+    bridge.postMessage({
       type: "deleteSession",
       sessionId: session.id,
-    } satisfies WebviewRequest);
+    });
   });
   actions.append(rename, remove);
   menu.append(summary, actions);
@@ -685,7 +680,7 @@ function createSessionMenu(session: ChatSessionSummary): HTMLDetailsElement {
 
 function requestNewSession(): void {
   setAuxiliaryPanel(sessionsPanel, sessionsToggle, false);
-  vscode.postMessage({ type: "newConversation" } satisfies WebviewRequest);
+  bridge.postMessage({ type: "newConversation" });
 }
 
 function setAuxiliaryPanel(
@@ -894,10 +889,10 @@ function createAttachmentChips(
           }
           return;
         }
-        vscode.postMessage({
+        bridge.postMessage({
           type: "loadAttachmentPreview",
           attachmentId: reference.id,
-        } satisfies WebviewRequest);
+        });
       });
       chip.append(previewButton);
       const preview = document.createElement("img");
@@ -926,10 +921,10 @@ function createAttachmentChips(
       remove.title = `Remove ${reference.name}`;
       remove.setAttribute("aria-label", `Remove attachment ${reference.name}`);
       remove.addEventListener("click", () => {
-        vscode.postMessage({
+        bridge.postMessage({
           type: "removePendingAttachment",
           attachmentId: reference.id,
-        } satisfies WebviewRequest);
+        });
       });
       chip.append(remove);
     }
@@ -1041,10 +1036,10 @@ function updateMentionSearch(): void {
   const query = mentionQuery;
   mentionSearchTimer = setTimeout(() => {
     mentionSearchTimer = undefined;
-    vscode.postMessage({
+    bridge.postMessage({
       type: "searchWorkspaceAttachments",
       query,
-    } satisfies WebviewRequest);
+    });
   }, 180);
 }
 
@@ -1060,17 +1055,17 @@ function selectMention(index: number): void {
   messageInput.setSelectionRange(mentionStart, mentionStart);
   mentionMenu.hidden = true;
   if (option.action.type === "workspace") {
-    vscode.postMessage({
+    bridge.postMessage({
       type: "attachWorkspacePath",
       candidate: option.action.candidate,
-    } satisfies WebviewRequest);
+    });
   } else {
-    vscode.postMessage({
+    bridge.postMessage({
       type:
         option.action.type === "editor"
           ? "attachActiveEditor"
           : "attachSelection",
-    } satisfies WebviewRequest);
+    });
   }
   resizeMessageInput();
   updateControls();
@@ -1482,12 +1477,7 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
   scrollToLatest();
 }
 
-window.addEventListener("message", (event: MessageEvent<unknown>) => {
-  const data = event.data;
-  if (!isExtensionResponse(data)) {
-    return;
-  }
-
+bridge.subscribe((data) => {
   if (data.type === "stateSync" || data.type === "sessionLoaded") {
     applyStateSnapshot(data.state);
   } else if (data.type === "sessionStorageInfo") {
@@ -1583,10 +1573,10 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
         state.selectedModel = models[0].name;
         saveState();
       }
-      vscode.postMessage({
+      bridge.postMessage({
         type: "getModelCapabilities",
         model: modelSelect.value,
-      } satisfies WebviewRequest);
+      });
     }
     updateControls();
   } else if (data.type === "chatChunk") {
@@ -1726,11 +1716,11 @@ function submitApproval(approved: boolean): void {
   if (!activeApproval) {
     return;
   }
-  vscode.postMessage({
+  bridge.postMessage({
     type: "approveTool",
     approvalId: activeApproval.approvalId,
     approved,
-  } satisfies WebviewRequest);
+  });
   approvalPanel.hidden = true;
   approveButton.disabled = true;
   rejectButton.disabled = true;
@@ -1784,10 +1774,10 @@ modelSelect.addEventListener("change", () => {
   if (modelSelect.value) {
     modelCapabilities = { status: "unknown" };
     modelCapabilitiesElement.textContent = modelCapabilitySummary();
-    vscode.postMessage({
+    bridge.postMessage({
       type: "getModelCapabilities",
       model: modelSelect.value,
-    } satisfies WebviewRequest);
+    });
   }
   updateControls();
 });
@@ -1801,7 +1791,7 @@ modeSelect.addEventListener("change", () => {
 
 refreshButton.addEventListener("click", () => {
   modelMenu.open = false;
-  vscode.postMessage({ type: "getModels" } satisfies WebviewRequest);
+  bridge.postMessage({ type: "getModels" });
 });
 
 sessionsToggle.addEventListener("click", () => {
@@ -1810,7 +1800,7 @@ sessionsToggle.addEventListener("click", () => {
   if (open) {
     setAuxiliaryPanel(settingsPanel, settingsToggle, false);
     setAuxiliaryPanel(inspectorPanel, inspectorToggle, false);
-    vscode.postMessage({ type: "listSessions" } satisfies WebviewRequest);
+    bridge.postMessage({ type: "listSessions" });
   }
 });
 
@@ -1822,10 +1812,10 @@ sessionSearch.addEventListener("input", () => {
   }
   sessionSearchTimer = setTimeout(() => {
     sessionSearchTimer = undefined;
-    vscode.postMessage({
+    bridge.postMessage({
       type: "searchSessions",
       query: sessionSearchQuery,
-    } satisfies WebviewRequest);
+    });
   }, 180);
 });
 
@@ -1839,11 +1829,11 @@ sessionRenameDialog.addEventListener("close", () => {
     title.length > 0 &&
     title.length <= 80
   ) {
-    vscode.postMessage({
+    bridge.postMessage({
       type: "renameSession",
       sessionId,
       title,
-    } satisfies WebviewRequest);
+    });
   }
 });
 
@@ -1901,10 +1891,10 @@ sendButton.addEventListener("click", (event) => {
     return;
   }
   event.preventDefault();
-  vscode.postMessage({
+  bridge.postMessage({
     type: "cancel",
     requestId: activeRequestId,
-  } satisfies WebviewRequest);
+  });
 });
 
 newConversationButton.addEventListener("click", requestNewSession);
@@ -1932,7 +1922,7 @@ attachmentMenu.addEventListener("click", (event) => {
   }
   attachmentMenu.open = false;
   clearAttachmentError();
-  vscode.postMessage({ type: action } satisfies WebviewRequest);
+  bridge.postMessage({ type: action });
 });
 
 async function postDroppedFiles(files: FileList | File[]): Promise<void> {
@@ -1974,10 +1964,10 @@ async function postDroppedFiles(files: FileList | File[]): Promise<void> {
       }),
     );
     clearAttachmentError();
-    vscode.postMessage({
+    bridge.postMessage({
       type: "attachDroppedFiles",
       files: data,
-    } satisfies WebviewRequest);
+    });
   } catch (error) {
     showAttachmentError(
       error instanceof Error ? error.message : "Unable to read dropped files.",
@@ -2074,17 +2064,17 @@ storagePath.addEventListener("input", () => {
   renderSessionStorageDraft();
 });
 storageBrowse.addEventListener("click", () => {
-  vscode.postMessage({ type: "browseSessionStorage" } satisfies WebviewRequest);
+  bridge.postMessage({ type: "browseSessionStorage" });
 });
 storageChange.addEventListener("click", () => {
-  vscode.postMessage({
+  bridge.postMessage({
     type: "changeSessionStorage",
     isDefault: sessionStorageDraft.mode === "default",
     path: sessionStorageDraft.customPath,
-  } satisfies WebviewRequest);
+  });
 });
 storageOpen.addEventListener("click", () => {
-  vscode.postMessage({ type: "openSessionStorage" } satisfies WebviewRequest);
+  bridge.postMessage({ type: "openSessionStorage" });
 });
 storageReset.addEventListener("click", () => {
   sessionStorageDraft = updateSessionStorageMode(
@@ -2159,12 +2149,12 @@ chatForm.addEventListener("submit", (event) => {
       },
     };
     saveState();
-    vscode.postMessage({
+    bridge.postMessage({
       type: "chat",
       requestId,
       payload,
       attachmentIds,
-    } satisfies WebviewRequest);
+    });
   } else {
     state.agentConversation.push({
       role: "user",
@@ -2198,13 +2188,13 @@ chatForm.addEventListener("submit", (event) => {
       maxIterations: state.maxIterations,
     };
     saveState();
-    vscode.postMessage({
+    bridge.postMessage({
       type: "agent",
       requestId,
       payload,
       attachmentIds,
-    } satisfies WebviewRequest);
+    });
   }
 });
 
-vscode.postMessage({ type: "webviewReady" } satisfies WebviewRequest);
+bridge.postMessage({ type: "webviewReady" });
