@@ -1,3 +1,4 @@
+import { mountSessionPanel } from "./webview/components/SessionPanel";
 import { mountInspectorPanel } from "./webview/components/InspectorPanel";
 import { formatBytes } from "./webview/utilities/formatMetrics";
 import {
@@ -29,7 +30,6 @@ import type {
 import type { ConversationMessage } from "./shared/types/message.types";
 import type { ChatPreferences } from "./shared/types/preferences.types";
 import type {
-  ChatSessionSummary,
   SessionStorageInfo,
   SessionStorageOperationState,
 } from "./shared/types/session.types";
@@ -69,9 +69,6 @@ export function mountChatView(controller: WebviewController) {
     controller.state.sessionStorage,
   );
   let storageOperationPending = false;
-  let sessionSearchQuery = "";
-  let renamingSessionId: string | null = null;
-  let sessionSearchTimer: ReturnType<typeof setTimeout> | undefined;
 
   const header = mountChatHeader(document, {
     onModelChange: changeModel,
@@ -86,20 +83,18 @@ export function mountChatView(controller: WebviewController) {
   const messageList = requiredElement<HTMLOListElement>("messages");
   const sendButton = requiredElement<HTMLButtonElement>("send-button");
   const sendButtonIcon = requiredSvgElement("send-button-icon");
-  const sessionsPanel = requiredElement<HTMLDetailsElement>("sessions-panel");
-  const sessionsClose = requiredElement<HTMLButtonElement>("sessions-close");
-  const sessionNewButton =
-    requiredElement<HTMLButtonElement>("session-new-button");
-  const sessionList = requiredElement<HTMLUListElement>("session-list");
-  const sessionSearch = requiredElement<HTMLInputElement>("session-search");
-  const sessionEmpty = requiredElement<HTMLParagraphElement>("session-empty");
-  const sessionReadOnlyBanner =
-    requiredElement<HTMLParagraphElement>("session-read-only");
-  const sessionRenameDialog = requiredElement<HTMLDialogElement>(
-    "session-rename-dialog",
-  );
-  const sessionRenameInput = requiredElement<HTMLInputElement>(
-    "session-rename-input",
+  const sessions = mountSessionPanel(
+    requiredElement<HTMLDetailsElement>("sessions-panel"),
+    requiredElement<HTMLDialogElement>("session-rename-dialog"),
+    requiredElement<HTMLElement>("session-read-only"),
+    {
+      onClose: () => setAuxiliaryPanel("sessions", false),
+      onNewConversation: requestNewSession,
+      onSearch: (query) => controller.send({ type: "searchSessions", query }),
+      onSelect: (sessionId) => controller.send({ type: "switchSession", sessionId }),
+      onRename: (sessionId, title) => controller.send({ type: "renameSession", sessionId, title }),
+      onDelete: (sessionId) => controller.send({ type: "deleteSession", sessionId }),
+    },
   );
   const settingsPanel = requiredElement<HTMLDetailsElement>("settings-panel");
   const inspector = mountInspectorPanel(requiredElement<HTMLDetailsElement>("inspector"), {
@@ -305,6 +300,7 @@ export function mountChatView(controller: WebviewController) {
     }
     messageInput.disabled = readOnly;
     header.setDisabled(requestBusy, readOnly);
+    sessions.update(controller.state.sessions, controller.state.currentSessionId, requestBusy, readOnly);
     contextLength.disabled = requestBusy || readOnly;
     temperatureInput.disabled = requestBusy || readOnly;
     maxOutput.disabled = requestBusy || readOnly;
@@ -349,7 +345,6 @@ export function mountChatView(controller: WebviewController) {
       "aria-busy",
       String(storageOperationPending),
     );
-    sessionReadOnlyBanner.hidden = !readOnly;
     iterationsSetting.hidden = header.selectedMode !== "agent";
     sendButton.disabled = generating
       ? false
@@ -380,13 +375,11 @@ export function mountChatView(controller: WebviewController) {
     sendButton.classList.toggle("send-button--stop", generating);
     sendButton.title = sendLabel;
     sendButton.setAttribute("aria-label", sendLabel);
-    sessionNewButton.disabled = requestBusy;
     for (const button of chatForm.querySelectorAll<HTMLButtonElement>(
       "[data-attachment-action]",
     )) {
       button.disabled = requestBusy || readOnly;
     }
-    renderSessions();
   }
 
   function renderSessionStorageDraft(): void {
@@ -452,204 +445,27 @@ export function mountChatView(controller: WebviewController) {
     }
   }
 
-  function renderSessions(): void {
-    sessionList.replaceChildren();
-    const query = sessionSearchQuery.trim().toLocaleLowerCase();
-    const filtered = controller.state.sessions.filter((session) =>
-      session.title.toLocaleLowerCase().includes(query),
-    );
-    sessionEmpty.hidden = filtered.length > 0;
-    sessionEmpty.textContent =
-      controller.state.sessions.length === 0 && !query
-        ? "No conversations yet."
-        : "No conversations match your search.";
-    const groups = new Map<string, ChatSessionSummary[]>();
-    const groupOrder = ["Today", "Yesterday", "Previous 7 days", "Older"];
-    for (const session of filtered) {
-      const group = sessionDateGroup(session.updatedAt);
-      const entries = groups.get(group) ?? [];
-      entries.push(session);
-      groups.set(group, entries);
-    }
-    for (const group of groupOrder) {
-      const entries = groups.get(group);
-      if (!entries || entries.length === 0) {
-        continue;
-      }
-      const headingItem = document.createElement("li");
-      const heading = document.createElement("h3");
-      heading.className = "session-group-heading";
-      heading.textContent = group;
-      headingItem.append(heading);
-      sessionList.append(headingItem);
-      for (const session of entries) {
-        const item = document.createElement("li");
-        item.className = "session-row";
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "session-entry";
-        button.title = `${session.title} · ${new Date(session.updatedAt).toLocaleString()}`;
-        button.disabled =
-          controller.state.activeRequestId !== null ||
-          controller.state.status === "generating" ||
-          session.id === controller.state.currentSessionId;
-        if (session.id === controller.state.currentSessionId) {
-          button.classList.add("session-entry--current");
-          button.setAttribute("aria-current", "page");
-        }
-
-        const icon = document.createElementNS(
-          "http://www.w3.org/2000/svg",
-          "svg",
-        );
-        icon.setAttribute("viewBox", "0 0 24 24");
-        icon.setAttribute("aria-hidden", "true");
-        icon.classList.add("session-entry__icon");
-        const iconPath = document.createElementNS(
-          "http://www.w3.org/2000/svg",
-          "path",
-        );
-        iconPath.setAttribute("d", "M4 5h16v14H4zM8 9h8M8 13h5");
-        icon.append(iconPath);
-
-        const body = document.createElement("span");
-        body.className = "session-entry__body";
-        const title = document.createElement("span");
-        title.className = "session-entry__title";
-        title.textContent = session.title;
-        const meta = document.createElement("span");
-        meta.className = "session-entry__meta";
-        const time = document.createElement("time");
-        time.className = "session-entry__time";
-        time.dateTime = new Date(session.updatedAt).toISOString();
-        time.textContent = new Date(session.updatedAt).toLocaleDateString(
-          undefined,
-          {
-            month: "short",
-            day: "numeric",
-          },
-        );
-        meta.append(time);
-        if (session.readOnly) {
-          const readonly = document.createElement("span");
-          readonly.className = "session-entry__readonly";
-          readonly.textContent = "Read-only";
-          meta.append(readonly);
-        }
-        body.append(title, meta);
-        button.append(icon, body);
-        button.addEventListener("click", () => {
-          if (controller.state.activeRequestId) {
-            return;
-          }
-          controller.send({
-            type: "switchSession",
-            sessionId: session.id,
-          });
-          setAuxiliaryPanel("sessions", false);
-        });
-        item.append(button, createSessionMenu(session));
-        sessionList.append(item);
-      }
-    }
-  }
-
-  function sessionDateGroup(updatedAt: number): string {
-    const date = new Date(updatedAt);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const sessionDay = new Date(date);
-    sessionDay.setHours(0, 0, 0, 0);
-    const daysAgo = Math.floor(
-      (today.getTime() - sessionDay.getTime()) / 86_400_000,
-    );
-    if (daysAgo <= 0) {
-      return "Today";
-    }
-    if (daysAgo === 1) {
-      return "Yesterday";
-    }
-    if (daysAgo < 7) {
-      return "Previous 7 days";
-    }
-    return "Older";
-  }
-
-  function createSessionMenu(session: ChatSessionSummary): HTMLDetailsElement {
-    const menu = document.createElement("details");
-    menu.className = "session-menu";
-    const summary = document.createElement("summary");
-    summary.title = "Session actions";
-    summary.setAttribute("aria-label", `Actions for ${session.title}`);
-    const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    icon.setAttribute("viewBox", "0 0 24 24");
-    icon.setAttribute("aria-hidden", "true");
-    for (const x of [5, 12, 19]) {
-      const dot = document.createElementNS(
-        "http://www.w3.org/2000/svg",
-        "circle",
-      );
-      dot.setAttribute("cx", String(x));
-      dot.setAttribute("cy", "12");
-      dot.setAttribute("r", "1");
-      icon.append(dot);
-    }
-    summary.append(icon);
-    const actions = document.createElement("div");
-    actions.className = "session-menu__items";
-    const rename = document.createElement("button");
-    rename.type = "button";
-    rename.textContent = "Rename";
-    rename.disabled = Boolean(session.readOnly);
-    rename.addEventListener("click", () => {
-      menu.open = false;
-      renamingSessionId = session.id;
-      sessionRenameInput.value = session.title;
-      sessionRenameDialog.showModal();
-      sessionRenameInput.focus();
-      sessionRenameInput.select();
-    });
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.textContent = "Delete";
-    remove.disabled =
-      Boolean(session.readOnly) ||
-      (session.id === controller.state.currentSessionId &&
-        (controller.state.activeRequestId !== null ||
-          controller.state.status === "generating"));
-    remove.addEventListener("click", () => {
-      menu.open = false;
-      controller.send({
-        type: "deleteSession",
-        sessionId: session.id,
-      });
-    });
-    actions.append(rename, remove);
-    menu.append(summary, actions);
-    return menu;
-  }
-
   function requestNewSession(): void {
     setAuxiliaryPanel("sessions", false);
     controller.send({ type: "newConversation" });
   }
 
   const auxiliaryPanels = {
-    sessions: sessionsPanel,
-    settings: settingsPanel,
+    sessions,
+    settings: {
+      get open() { return settingsPanel.open; },
+      setOpen(open: boolean) { settingsPanel.open = open; },
+    },
+    inspector,
   };
 
   function setAuxiliaryPanel(panel: HeaderPanel, open: boolean): void {
-    if (panel === "inspector") {
-      inspector.setOpen(open);
-    } else {
-      auxiliaryPanels[panel].open = open;
-    }
+    auxiliaryPanels[panel].setOpen(open);
     header.setPanelExpanded(panel, open);
   }
 
   function toggleAuxiliaryPanel(panel: HeaderPanel): void {
-    const open = !(panel === "inspector" ? inspector.open : auxiliaryPanels[panel].open);
+    const open = !auxiliaryPanels[panel].open;
     setAuxiliaryPanel(panel, open);
     if (!open) {
       return;
@@ -1310,7 +1126,6 @@ export function mountChatView(controller: WebviewController) {
         snapshot.sessionStorage.error ?? "Session storage is unavailable.",
       );
     }
-    renderSessions();
     scrollToLatest();
   }
 
@@ -1335,7 +1150,6 @@ export function mountChatView(controller: WebviewController) {
         controller.state.sessions = data.sessions;
       }
       controller.state.currentSessionId = data.currentSessionId;
-      renderSessions();
     } else if (data.type === "sessionError") {
       showSessionError(data.message);
     } else if (data.type === "attachmentsUpdated") {
@@ -1593,39 +1407,6 @@ export function mountChatView(controller: WebviewController) {
     updateControls();
   }
 
-  sessionSearch.addEventListener("input", () => {
-    sessionSearchQuery = sessionSearch.value;
-    renderSessions();
-    if (sessionSearchTimer) {
-      clearTimeout(sessionSearchTimer);
-    }
-    sessionSearchTimer = setTimeout(() => {
-      sessionSearchTimer = undefined;
-      controller.send({
-        type: "searchSessions",
-        query: sessionSearchQuery,
-      });
-    }, 180);
-  });
-
-  sessionRenameDialog.addEventListener("close", () => {
-    const sessionId = renamingSessionId;
-    renamingSessionId = null;
-    const title = sessionRenameInput.value.trim();
-    if (
-      sessionRenameDialog.returnValue === "rename" &&
-      sessionId &&
-      title.length > 0 &&
-      title.length <= 80
-    ) {
-      controller.send({
-        type: "renameSession",
-        sessionId,
-        title,
-      });
-    }
-  });
-
   settingsInferenceTab.addEventListener("click", () =>
     selectSettingsTab("inference"),
   );
@@ -1650,9 +1431,6 @@ export function mountChatView(controller: WebviewController) {
     });
   }
 
-  sessionsClose.addEventListener("click", () =>
-    setAuxiliaryPanel("sessions", false),
-  );
   settingsClose.addEventListener("click", () =>
     setAuxiliaryPanel("settings", false),
   );
@@ -1667,8 +1445,6 @@ export function mountChatView(controller: WebviewController) {
       requestId: controller.state.activeRequestId,
     });
   });
-
-  sessionNewButton.addEventListener("click", requestNewSession);
 
   attachmentMenu.addEventListener("click", (event) => {
     const target = event.target;
@@ -1996,6 +1772,7 @@ export function mountChatView(controller: WebviewController) {
     dispose(): void {
       header.dispose();
       inspector.dispose();
+      sessions.dispose();
       approvalPanel.dispose();
     },
   };
