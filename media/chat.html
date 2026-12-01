@@ -24,6 +24,7 @@
 				<option value="">Connecting to Ollama...</option>
 			</select>
 			<div id="connection-status" class="status status--connecting" role="status">Connecting...</div>
+			<div id="execution-state" class="execution-state" role="status" hidden></div>
 			<div id="agent-status" class="agent-status" role="status" hidden></div>
 			<div class="header-actions">
 				<button id="new-conversation-button" type="button">New conversation</button>
@@ -66,7 +67,18 @@
 			</details>
 			<details id="inspector" class="inspector">
 				<summary>Request inspector</summary>
-				<pre id="inspector-content">No request submitted yet.</pre>
+				<details>
+					<summary>Exact outgoing request</summary>
+					<pre id="inspector-content">No request submitted yet.</pre>
+				</details>
+				<details>
+					<summary>Performance metrics</summary>
+					<pre id="inspector-metrics">No request metrics yet.</pre>
+				</details>
+				<details>
+					<summary>Execution timeline and raw stream</summary>
+					<pre id="inspector-timeline">No execution events yet.</pre>
+				</details>
 			</details>
 			<section id="approval-panel" class="approval" aria-live="polite" hidden>
 				<strong id="approval-title">Approval required</strong>

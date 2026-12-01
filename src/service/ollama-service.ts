@@ -13,6 +13,21 @@ export interface OllamaModel {
   modified_at: string;
 }
 
+export interface OllamaRunningModel {
+  name: string;
+  size: number;
+  sizeVram?: number;
+}
+
+export interface OllamaInferenceStats {
+  totalDurationNs?: number;
+  loadDurationNs?: number;
+  promptEvalCount?: number;
+  promptEvalDurationNs?: number;
+  evalCount?: number;
+  evalDurationNs?: number;
+}
+
 export interface OllamaChatChunk {
   message?: {
     role?: unknown;
@@ -32,10 +47,13 @@ export class OllamaService {
   private readonly baseUrl = "http://127.0.0.1:11434";
 
   async getModels(signal?: AbortSignal): Promise<OllamaModel[]> {
+    const requestSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(5000)])
+      : AbortSignal.timeout(5000);
     const response = await fetch(`${this.baseUrl}/api/tags`, {
       method: "GET",
       redirect: "error",
-      signal: signal ?? AbortSignal.timeout(5000),
+      signal: requestSignal,
     });
 
     if (!response.ok) {
@@ -72,6 +90,47 @@ export class OllamaService {
       }
     }
     return models;
+  }
+
+  async getRunningModels(signal?: AbortSignal): Promise<OllamaRunningModel[]> {
+    const requestSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(3000)])
+      : AbortSignal.timeout(3000);
+    const response = await fetch(`${this.baseUrl}/api/ps`, {
+      method: "GET",
+      redirect: "error",
+      signal: requestSignal,
+    });
+    if (!response.ok) {
+      throw new Error(`Ollama returned HTTP ${response.status} for /api/ps.`);
+    }
+
+    let data: unknown;
+    try {
+      data = await response.json();
+    } catch {
+      throw new Error("Ollama returned an invalid /api/ps response.");
+    }
+    if (!this.isRecord(data) || !Array.isArray(data.models)) {
+      throw new Error("Ollama returned an invalid running model list.");
+    }
+    return data.models.flatMap((item): OllamaRunningModel[] => {
+      if (
+        !this.isRecord(item) ||
+        typeof item.name !== "string" ||
+        typeof item.size !== "number" ||
+        !Number.isFinite(item.size)
+      ) {
+        return [];
+      }
+      return [{
+        name: item.name,
+        size: item.size,
+        ...(typeof item.size_vram === "number" && Number.isFinite(item.size_vram)
+          ? { sizeVram: item.size_vram }
+          : {}),
+      }];
+    });
   }
 
   createChatPayload(
@@ -112,6 +171,7 @@ export class OllamaService {
     payload: ChatPayload | OllamaAgentPayload,
     signal: AbortSignal,
     onChunk: (content: string, thinking: string) => void,
+    onObservation?: (rawChunk: string, stats?: OllamaInferenceStats) => void,
   ): Promise<AgentMessage> {
     let response: Response;
     try {
@@ -165,6 +225,7 @@ export class OllamaService {
         const chunk = this.processLine(line);
         if (!chunk) {continue;}
         if (chunk.done) {sawDone = true;}
+        onObservation?.(line, chunk.stats);
         content += chunk.content;
         thinking += chunk.thinking;
         for (const [index, call] of chunk.toolCalls) {
@@ -180,6 +241,7 @@ export class OllamaService {
       const chunk = this.processLine(buffer);
       if (chunk) {
         if (chunk.done) {sawDone = true;}
+        onObservation?.(buffer, chunk.stats);
         content += chunk.content;
         thinking += chunk.thinking;
         for (const [index, call] of chunk.toolCalls) {
@@ -208,6 +270,7 @@ export class OllamaService {
     thinking: string;
     done: boolean;
     toolCalls: Array<[number, ToolCall]>;
+    stats?: OllamaInferenceStats;
   } | undefined {
     const trimmed = line.trim();
     if (!trimmed) {
@@ -226,9 +289,10 @@ export class OllamaService {
       throw new Error(data.error);
     }
     const done = data.done === true;
+    const stats = this.inferenceStats(data);
     if (!this.isRecord(data.message)) {
       if (done) {
-        return { content: "", thinking: "", done, toolCalls: [] };
+        return { content: "", thinking: "", done, toolCalls: [], stats };
       }
       throw new Error("Ollama returned an invalid chat message.");
     }
@@ -243,7 +307,26 @@ export class OllamaService {
     const thinking =
       typeof data.message.thinking === "string" ? data.message.thinking : "";
     const toolCalls = this.parseToolCalls(data.message.tool_calls);
-    return { content, thinking, done, toolCalls };
+    return { content, thinking, done, toolCalls, stats };
+  }
+
+  private inferenceStats(value: Record<string, unknown>): OllamaInferenceStats | undefined {
+    const stats: OllamaInferenceStats = {};
+    const fields: Array<[keyof OllamaInferenceStats, string]> = [
+      ["totalDurationNs", "total_duration"],
+      ["loadDurationNs", "load_duration"],
+      ["promptEvalCount", "prompt_eval_count"],
+      ["promptEvalDurationNs", "prompt_eval_duration"],
+      ["evalCount", "eval_count"],
+      ["evalDurationNs", "eval_duration"],
+    ];
+    for (const [target, source] of fields) {
+      const item = value[source];
+      if (typeof item === "number" && Number.isFinite(item) && item >= 0) {
+        stats[target] = item;
+      }
+    }
+    return Object.keys(stats).length > 0 ? stats : undefined;
   }
 
   private parseToolCalls(value: unknown): Array<[number, ToolCall]> {

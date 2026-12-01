@@ -5,7 +5,8 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { AgentService } from "../agent/AgentService";
 import { ToolRegistry } from "../agent/ToolRegistry";
-import { AgentPayload, ToolCall } from "../chat/types";
+import { ChatPayload, AgentPayload, ToolCall } from "../chat/types";
+import { ChatViewProvider } from "../chat/ChatViewProvider";
 import { OllamaService } from "../service/ollama-service";
 import { WorkspaceService } from "../services/WorkspaceService";
 
@@ -44,7 +45,79 @@ function agentPayload(messages: AgentPayload["messages"] = []): AgentPayload {
   };
 }
 
-suite("Extension Test Suite", () => {
+function createMockView(
+  rejectMessage: (message: unknown) => boolean = () => false,
+): {
+  view: vscode.WebviewView;
+  messages: unknown[];
+  send(message: unknown): void;
+  dispose(): void;
+  setVisible(visible: boolean): void;
+} {
+  let receiveMessage: ((message: unknown) => void) | undefined;
+  let disposeView: (() => void) | undefined;
+  let changeVisibility: (() => void) | undefined;
+  const messages: unknown[] = [];
+  const webview = {
+    cspSource: "vscode-webview:",
+    html: "",
+    options: {},
+    asWebviewUri: (uri: vscode.Uri) => uri,
+    onDidReceiveMessage: (listener: (message: unknown) => void) => {
+      receiveMessage = listener;
+      return { dispose: () => undefined };
+    },
+    postMessage: async (message: unknown) => {
+      messages.push(message);
+      return !rejectMessage(message);
+    },
+  };
+  const mutableView = {
+    webview,
+    visible: true,
+    onDidDispose: (listener: () => void) => {
+      disposeView = listener;
+      return { dispose: () => undefined };
+    },
+    onDidChangeVisibility: (listener: () => void) => {
+      changeVisibility = listener;
+      return { dispose: () => undefined };
+    },
+  };
+  return {
+    view: mutableView as unknown as vscode.WebviewView,
+    messages,
+    send: (message) => receiveMessage?.(message),
+    dispose: () => disposeView?.(),
+    setVisible: (visible) => {
+      mutableView.visible = visible;
+      changeVisibility?.();
+    },
+  };
+}
+
+async function waitFor(
+  predicate: () => boolean,
+  failureMessage: string,
+): Promise<void> {
+  const deadline = Date.now() + 5000;
+  while (!predicate() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(predicate(), failureMessage);
+}
+
+function isMessageType(message: unknown, type: string): boolean {
+  return (
+    typeof message === "object" &&
+    message !== null &&
+    "type" in message &&
+    message.type === type
+  );
+}
+
+suite("Extension Test Suite", function () {
+  this.timeout(15000);
   vscode.window.showInformationMessage("Start all tests.");
 
   test("chat payload contains only explicit conversation context", () => {
@@ -111,6 +184,355 @@ suite("Extension Test Suite", () => {
       ]);
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("Ollama monitoring exposes loaded models and final chat statistics", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      if (String(input).endsWith("/api/ps")) {
+        return new Response(
+          JSON.stringify({
+            models: [{ name: "test-model", size: 1200, size_vram: 800 }],
+          }),
+          { status: 200 },
+        );
+      }
+      return ollamaStream({
+        message: { role: "assistant", content: "Done" },
+        done: true,
+        total_duration: 1_000_000_000,
+        load_duration: 100_000_000,
+        prompt_eval_count: 12,
+        prompt_eval_duration: 300_000_000,
+        eval_count: 6,
+        eval_duration: 600_000_000,
+      });
+    };
+    try {
+      const service = new OllamaService();
+      assert.deepStrictEqual(await service.getRunningModels(), [
+        { name: "test-model", size: 1200, sizeVram: 800 },
+      ]);
+      const observations: Array<{ raw: string; stats?: unknown }> = [];
+      await service.chat(
+        {
+          model: "test-model",
+          messages: [{ role: "user", content: "Test" }],
+          stream: true,
+          options: { num_ctx: 4096 },
+        },
+        new AbortController().signal,
+        () => undefined,
+        (raw, stats) => observations.push({ raw, stats }),
+      );
+      assert.strictEqual(observations.length, 1);
+      assert.match(observations[0].raw, /"eval_count":6/);
+      assert.deepStrictEqual(observations[0].stats, {
+        totalDurationNs: 1_000_000_000,
+        loadDurationNs: 100_000_000,
+        promptEvalCount: 12,
+        promptEvalDurationNs: 300_000_000,
+        evalCount: 6,
+        evalDurationNs: 600_000_000,
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("chat streaming survives sidebar disposal, restores state, and deduplicates replay", async () => {
+    const originalFetch = globalThis.fetch;
+    let chatCalls = 0;
+    const fetchUrls: string[] = [];
+    let aborted = false;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      fetchUrls.push(url);
+      if (url.endsWith("/api/tags")) {
+        return new Response(
+          JSON.stringify({
+            models: [{
+              name: "test-model",
+              model: "test-model",
+              size: 1200,
+              modified_at: "now",
+            }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/ps")) {
+        return new Response(JSON.stringify({ models: [] }), { status: 200 });
+      }
+      chatCalls += 1;
+      init?.signal?.addEventListener(
+        "abort",
+        () => {
+          aborted = true;
+          streamController?.error(new DOMException("Aborted", "AbortError"));
+        },
+        { once: true },
+      );
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          controller.enqueue(
+            new TextEncoder().encode(
+              '{"message":{"role":"assistant","content":"streamed "},"done":false}\n',
+            ),
+          );
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { "Content-Type": "application/x-ndjson" },
+      });
+    };
+
+    const provider = new ChatViewProvider(
+      vscode.Uri.file(path.resolve(__dirname, "../..")),
+    );
+    const first = createMockView();
+    try {
+      provider.resolveWebviewView(first.view);
+      first.send({ type: "webviewReady" });
+      await waitFor(
+        () => first.messages.some((message) => isMessageType(message, "models")),
+        "The initial webview did not receive model state.",
+      );
+      const payload: ChatPayload = {
+        model: "test-model",
+        messages: [{ role: "user", content: "Continue while hidden" }],
+        stream: true,
+        options: { num_ctx: 4096 },
+      };
+      const request = { type: "chat", requestId: "lifecycle-stream", payload };
+      first.send(request);
+      await waitFor(
+        () => first.messages.some((message) => isMessageType(message, "chatChunk")),
+        "The request did not begin streaming.",
+      );
+
+      first.setVisible(false);
+      first.dispose();
+      assert.strictEqual(aborted, false, "Disposing a hidden view must not abort inference.");
+
+      const reopened = createMockView();
+      provider.resolveWebviewView(reopened.view);
+      reopened.send({ type: "webviewReady" });
+      await waitFor(
+        () =>
+          reopened.messages.some((message) => {
+            if (!isMessageType(message, "stateSync")) {return false;}
+            const state = (message as { state?: { activeExecution?: {
+              active: boolean;
+              streamedContent: string;
+            } } }).state;
+            return state?.activeExecution?.active === true &&
+              state.activeExecution.streamedContent.includes("streamed");
+          }),
+        "The reopened sidebar did not restore the active stream.",
+      );
+
+      reopened.send(request);
+      reopened.setVisible(false);
+      reopened.setVisible(true);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.strictEqual(
+        chatCalls,
+        1,
+        `Replayed requests must not start inference twice. Requests: ${fetchUrls.join(", ")}`,
+      );
+      assert.strictEqual(aborted, false);
+
+      reopened.send({ type: "cancel", requestId: "lifecycle-stream" });
+      await waitFor(() => aborted, "The explicit Stop message did not abort inference.");
+      await waitFor(
+        () => reopened.messages.some((message) => isMessageType(message, "chatCancelled")),
+        "The cancelled request did not reach a terminal state.",
+      );
+    } finally {
+      provider.dispose();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("pending workspace approval survives a failed post and sidebar recreation", async () => {
+    const originalFetch = globalThis.fetch;
+    const originalApplyEdit = vscode.workspace.applyEdit;
+    const originalFolders = [...(vscode.workspace.workspaceFolders ?? [])];
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-ai-approval-lifecycle-"));
+    let chatCalls = 0;
+    const replies = [
+      ollamaStream({
+        message: {
+          role: "assistant",
+          tool_calls: [
+            {
+              function: {
+                name: "create_file",
+                arguments: { path: "approved.txt", content: "approved contents\n" },
+              },
+            },
+          ],
+        },
+        done: true,
+      }),
+      ollamaStream({
+        message: { role: "assistant", content: "The file was created." },
+        done: true,
+      }),
+    ];
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/tags")) {
+        return new Response(
+          JSON.stringify({
+            models: [{
+              name: "test-model",
+              model: "test-model",
+              size: 1200,
+              modified_at: "now",
+            }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/ps")) {
+        return new Response(JSON.stringify({ models: [] }), { status: 200 });
+      }
+      chatCalls += 1;
+      const reply = replies.shift();
+      if (!reply) {throw new Error("Unexpected inference request.");}
+      return reply;
+    };
+
+    const provider = new ChatViewProvider(
+      vscode.Uri.file(path.resolve(__dirname, "../..")),
+    );
+    const first = createMockView((message) => isMessageType(message, "toolApproval"));
+    let releaseApplyEdit: () => void = () => undefined;
+    let notifyApplyEditStarted: () => void = () => undefined;
+    let applyEditStarted = false;
+    const applyEditStartedPromise = new Promise<void>((resolve) => {
+      notifyApplyEditStarted = resolve;
+    });
+    const applyEditGate = new Promise<void>((resolve) => {
+      releaseApplyEdit = resolve;
+    });
+    Object.defineProperty(vscode.workspace, "applyEdit", {
+      configurable: true,
+      value: async (edit: vscode.WorkspaceEdit) => {
+        if (!applyEditStarted) {
+          applyEditStarted = true;
+          notifyApplyEditStarted();
+          await applyEditGate;
+        }
+        return originalApplyEdit.call(vscode.workspace, edit);
+      },
+    });
+    try {
+      assert.strictEqual(
+        vscode.workspace.updateWorkspaceFolders(0, originalFolders.length, {
+          uri: vscode.Uri.file(root),
+          name: "Approval lifecycle test",
+        }),
+        true,
+      );
+      assert.strictEqual(vscode.workspace.isTrusted, true);
+      provider.resolveWebviewView(first.view);
+      first.send({ type: "webviewReady" });
+      await waitFor(
+        () => first.messages.some((message) => isMessageType(message, "models")),
+        "The approval test webview did not receive model state.",
+      );
+
+      const payload = agentPayload();
+      const request = { type: "agent", requestId: "lifecycle-agent", payload };
+      first.send(request);
+      await waitFor(
+        () => first.messages.some((message) => isMessageType(message, "toolApproval")),
+        "The agent did not request approval.",
+      );
+      assert.strictEqual(chatCalls, 1);
+      await assert.rejects(readFile(path.join(root, "approved.txt"), "utf8"));
+
+      const approvalMessage = first.messages.find((message) =>
+        isMessageType(message, "toolApproval"),
+      ) as { approval: { approvalId: string } };
+      first.dispose();
+      const reopened = createMockView();
+      provider.resolveWebviewView(reopened.view);
+      reopened.send({ type: "webviewReady" });
+      await waitFor(
+        () =>
+          reopened.messages.some((message) => {
+            if (!isMessageType(message, "stateSync")) {return false;}
+            return (message as { state?: { pendingApproval?: {
+              approvalId: string;
+            } } }).state?.pendingApproval?.approvalId === approvalMessage.approval.approvalId;
+          }),
+        "The pending approval was not restored in the reopened sidebar.",
+      );
+      reopened.send(request);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.strictEqual(chatCalls, 1, "Replayed agent requests must not execute tools twice.");
+      await assert.rejects(readFile(path.join(root, "approved.txt"), "utf8"));
+
+      reopened.send({
+        type: "approveTool",
+        approvalId: approvalMessage.approval.approvalId,
+        approved: true,
+      });
+      await applyEditStartedPromise;
+      reopened.dispose();
+      const duringToolExecution = createMockView();
+      provider.resolveWebviewView(duringToolExecution.view);
+      duringToolExecution.send({ type: "webviewReady" });
+      await waitFor(
+        () =>
+          duringToolExecution.messages.some((message) => {
+            if (!isMessageType(message, "stateSync")) {return false;}
+            const state = (message as { state?: {
+              activeExecution?: { active: boolean; phase: string };
+              pendingApproval?: unknown;
+            } }).state;
+            return state?.activeExecution?.active === true &&
+              state.activeExecution.phase === "executing-tool" &&
+              state.pendingApproval === undefined;
+          }),
+        "The executing tool was not restored after switching views.",
+      );
+      releaseApplyEdit();
+      await waitFor(
+        () => chatCalls === 2 &&
+          duringToolExecution.messages.some((message) => isMessageType(message, "agentDone")),
+        "The explicitly approved agent run did not finish.",
+      );
+      assert.strictEqual(
+        await readFile(path.join(root, "approved.txt"), "utf8"),
+        "approved contents\n",
+      );
+    } finally {
+      releaseApplyEdit();
+      provider.dispose();
+      globalThis.fetch = originalFetch;
+      Object.defineProperty(vscode.workspace, "applyEdit", {
+        configurable: true,
+        value: originalApplyEdit,
+      });
+      const currentFolderCount = vscode.workspace.workspaceFolders?.length ?? 0;
+      vscode.workspace.updateWorkspaceFolders(
+        0,
+        currentFolderCount,
+        ...originalFolders.map((folder) => ({
+          uri: folder.uri,
+          name: folder.name,
+        })),
+      );
+      await rm(root, { recursive: true, force: true });
     }
   });
 
@@ -308,6 +730,9 @@ suite("Extension Test Suite", () => {
         {
           onChunk: () => undefined,
           onStatus: () => undefined,
+          onToolCall: () => undefined,
+          onToolExecution: () => undefined,
+          onObservation: () => undefined,
           onApproval: async () => false,
           onToolResult: () => undefined,
           onRequest: () => undefined,
@@ -358,6 +783,9 @@ suite("Extension Test Suite", () => {
         agent.run(agentPayload(), new AbortController().signal, {
           onChunk: () => undefined,
           onStatus: () => undefined,
+          onToolCall: () => undefined,
+          onToolExecution: () => undefined,
+          onObservation: () => undefined,
           onApproval: async () => false,
           onToolResult: () => undefined,
           onRequest: () => undefined,
@@ -398,6 +826,9 @@ suite("Extension Test Suite", () => {
       const run = agent.run(agentPayload(), controller.signal, {
         onChunk: () => undefined,
         onStatus: () => undefined,
+        onToolCall: () => undefined,
+        onToolExecution: () => undefined,
+        onObservation: () => undefined,
         onApproval: async () => false,
         onToolResult: () => undefined,
         onRequest: () => undefined,

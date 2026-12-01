@@ -86,6 +86,16 @@ h1 {
   color: var(--vscode-progressBar-background);
 }
 
+.execution-state {
+  margin-top: 6px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 12px;
+}
+
+.execution-state[hidden] {
+  display: none;
+}
+
 .chat__header,
 .composer {
   flex-shrink: 0;

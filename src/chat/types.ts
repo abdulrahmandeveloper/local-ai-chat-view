@@ -81,7 +81,90 @@ export interface PendingToolApproval extends AgentToolStatus {
   diff: string;
 }
 
+export interface ChatPreferences {
+  selectedModel?: string;
+  mode: "chat" | "agent";
+  systemPrompt: string;
+  numCtx: number;
+  temperature?: number;
+  numPredict?: number;
+  reasoningEffort?: "low" | "medium" | "high";
+  historyEnabled: boolean;
+  maxIterations: number;
+}
+
+export type ExecutionPhase =
+  | "idle"
+  | "loading-model"
+  | "processing-request"
+  | "receiving-reasoning"
+  | "generating-response"
+  | "requesting-tool"
+  | "executing-tool"
+  | "awaiting-approval"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export interface InspectorEvent {
+  id: number;
+  timestamp: string;
+  type: string;
+  summary: string;
+  iteration?: number;
+  details?: unknown;
+}
+
+export interface InferenceMetrics {
+  model: string;
+  modelSizeBytes?: number;
+  loadedModelSizeBytes?: number;
+  modelPlacement?: "CPU" | "GPU" | "Mixed";
+  contextLength: number;
+  elapsedMs: number;
+  generatedTokens?: number;
+  generatedTokensEstimated: boolean;
+  generationTokensPerSecond?: number;
+  totalInferenceMs?: number;
+  promptTokens?: number;
+  promptEvaluationMs?: number;
+  promptTokensPerSecond?: number;
+  modelLoadMs?: number;
+  iterations: number;
+  executedTools: number;
+  contextUtilization?: number;
+}
+
+export interface InspectorSnapshot {
+  phase: ExecutionPhase;
+  request?: InspectorPayload;
+  metrics?: InferenceMetrics;
+  events: InspectorEvent[];
+}
+
+export interface ActiveExecutionSnapshot {
+  requestId: string;
+  active: boolean;
+  mode: "chat" | "agent";
+  phase: ExecutionPhase;
+  streamedContent: string;
+  streamedThinking: string;
+  inspector: InspectorSnapshot;
+}
+
+export interface WebviewStateSnapshot {
+  preferences: ChatPreferences;
+  models: Array<{ name: string; size: number; modifiedAt: string }>;
+  status: ChatStatus;
+  chatConversation: ConversationMessage[];
+  agentConversation: AgentMessage[];
+  activeExecution?: ActiveExecutionSnapshot;
+  pendingApproval?: PendingToolApproval;
+}
+
 export type WebviewRequest =
+  | { type: "webviewReady" }
+  | { type: "updatePreferences"; preferences: ChatPreferences }
   | { type: "getModels" }
   | { type: "chat"; requestId: string; payload: ChatPayload }
   | { type: "agent"; requestId: string; payload: AgentPayload }
@@ -104,6 +187,8 @@ export type InspectorPayload =
     };
 
 export type ExtensionResponse =
+  | { type: "stateSync"; state: WebviewStateSnapshot }
+  | { type: "inspectorUpdate"; requestId: string; inspector: InspectorSnapshot }
   | { type: "status"; status: ChatStatus; message?: string }
   | {
       type: "models";

@@ -8,11 +8,12 @@ workspace, or add hidden prompt context.
 
 - Dynamic Ollama model discovery and manual refresh
 - Streaming `/api/chat` responses
-- Conversation history kept in webview state
+- Conversation, settings, and execution state owned by the extension host
+- Sidebar state restoration and continued inference/tool execution while hidden
 - Stop/cancel and 120-second generation timeout
 - GPT-OSS reasoning sections for `message.thinking`
 - Optional context length, temperature, output limit, reasoning effort, and system prompt
-- Request inspector showing the payload and conversation message count
+- Live request inspector with exact request payloads, streamed events, tool/approval history, and Ollama metrics
 - Agent mode with native Ollama tool calling for workspace inspection and approved changes
 - Explicit per-change approval with a diff preview
 - VS Code theme and narrow-sidebar styling
@@ -47,9 +48,17 @@ execution, deletion, or external network tools are available.
 4. Open **Local AI Chat** from the Activity Bar.
 5. Confirm that installed models appear and the status becomes **Connected**.
 6. Send a prompt. Open **Settings** to configure inference parameters.
-7. Use **Stop** during generation and **New conversation** to clear history.
-8. Select **Agent**, choose a workspace folder, and ask it to inspect a file or
+7. Switch to **File Explorer** while a response is streaming, then return to
+   **Local AI Chat** and confirm the response and inspector continue.
+8. Use **Stop** during generation and **New conversation** to clear history.
+9. Select **Agent**, choose a workspace folder, and ask it to inspect a file or
    propose a change. Approve or reject each proposed modification in the sidebar.
+10. Switch away while an approval is pending, return, and confirm the pending
+    change is still waiting for an explicit decision.
+
+The inspector keeps a bounded in-memory timeline and does not write request
+contents to disk. Live token estimates are identified as estimates; final
+inference measurements come from Ollama response metadata when available.
 
 Stop Ollama and refresh models to test the disconnected state.
 

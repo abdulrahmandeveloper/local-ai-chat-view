@@ -5,7 +5,7 @@ import {
   OllamaAgentPayload,
   ToolCall,
 } from "../chat/types";
-import { OllamaService } from "../service/ollama-service";
+import { OllamaInferenceStats, OllamaService } from "../service/ollama-service";
 import { ApprovalHandler, ToolRegistry } from "./ToolRegistry";
 
 export interface AgentRunCallbacks {
@@ -18,6 +18,9 @@ export interface AgentRunCallbacks {
     result: string;
     approved: boolean | null;
   }): void;
+  onToolCall(call: ToolCall, iteration: number): void;
+  onToolExecution(): void;
+  onObservation(rawChunk: string, stats?: OllamaInferenceStats): void;
   onRequest(payload: OllamaAgentPayload): void;
   onHistory(messages: AgentMessage[]): void;
 }
@@ -91,6 +94,7 @@ export class AgentService {
         payload,
         signal,
         callbacks.onChunk,
+        callbacks.onObservation,
       );
       if (assistant.role !== "assistant") {
         throw new Error("Ollama returned a non-assistant response.");
@@ -132,6 +136,7 @@ export class AgentService {
 
       for (const call of calls) {
         this.throwIfCancelled(signal);
+        callbacks.onToolCall(call, iteration);
         const targetPath = this.targetPath(call);
         const status: Omit<AgentToolStatus, "requestId"> = {
           iteration,
@@ -140,6 +145,7 @@ export class AgentService {
           operation: this.operationName(call.function.name),
         };
         callbacks.onStatus(status);
+        callbacks.onToolExecution();
 
         let content: string;
         try {
