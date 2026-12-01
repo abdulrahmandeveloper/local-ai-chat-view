@@ -1,6 +1,13 @@
+import {
+  mountChatHeader,
+  type HeaderPanel,
+} from "./webview/components/ChatHeader";
 import { mountApprovalPanel } from "./webview/components/ApprovalPanel";
 import type { AgentMessage } from "../agent/types/agent.types";
-import type { AttachmentReference, ModelCapabilities } from "../attachments/types/attachment.types";
+import type {
+  AttachmentReference,
+  ModelCapabilities,
+} from "../attachments/types/attachment.types";
 import type { ChatPayload } from "../integrations/ollama/types/payload.types";
 import type {
   AgentPayload,
@@ -15,7 +22,10 @@ import type {
   WebviewStateSnapshot,
 } from "./shared/protocol/types/snapshot.types";
 import type { ContextMemory } from "./shared/types/context.types";
-import type { InferenceMetrics, InspectorSnapshot } from "./shared/types/inspector.types";
+import type {
+  InferenceMetrics,
+  InspectorSnapshot,
+} from "./shared/types/inspector.types";
 import type { ConversationMessage } from "./shared/types/message.types";
 import type { ChatPreferences } from "./shared/types/preferences.types";
 import type {
@@ -24,7 +34,12 @@ import type {
   SessionStorageOperationState,
 } from "./shared/types/session.types";
 import { DEFAULT_CHAT_PREFERENCES } from "./shared/constants/preferences.constants";
-import type { ChatViewState, MentionOption, ModelInfo } from "./webview/types/webviewState.types";
+import type {
+  ChatMode,
+  ChatViewState,
+  MentionOption,
+  ModelInfo,
+} from "./webview/types/webviewState.types";
 import { createIcon } from "./icons";
 import { renderMarkdown } from "./markdown";
 import {
@@ -52,26 +67,27 @@ export function mountChatView(controller: WebviewController) {
   let currentContextMemory: ContextMemory | undefined;
   let contextCompactionRunning = false;
   let streamRenderFrame: number | null = null;
-  let sessionStorageDraft: SessionStorageDraft =
-    createSessionStorageDraft(controller.state.sessionStorage);
+  let sessionStorageDraft: SessionStorageDraft = createSessionStorageDraft(
+    controller.state.sessionStorage,
+  );
   let storageOperationPending = false;
   let sessionSearchQuery = "";
   let renamingSessionId: string | null = null;
   let sessionSearchTimer: ReturnType<typeof setTimeout> | undefined;
 
+  const header = mountChatHeader(document, {
+    onModelChange: changeModel,
+    onModeChange: changeMode,
+    onRefresh: () => controller.send({ type: "getModels" }),
+    onNewConversation: requestNewSession,
+    onTogglePanel: toggleAuxiliaryPanel,
+  });
+
   const chatForm = requiredElement<HTMLFormElement>("chat-form");
   const messageInput = requiredElement<HTMLTextAreaElement>("message-input");
   const messageList = requiredElement<HTMLOListElement>("messages");
-  const modelSelect = requiredElement<HTMLSelectElement>("model-select");
-  const modeSelect = requiredElement<HTMLSelectElement>("mode-select");
   const sendButton = requiredElement<HTMLButtonElement>("send-button");
   const sendButtonIcon = requiredSvgElement("send-button-icon");
-  const refreshButton = requiredElement<HTMLButtonElement>("refresh-button");
-  const modelMenu = requiredElement<HTMLDetailsElement>("model-menu");
-  const newConversationButton = requiredElement<HTMLButtonElement>(
-    "new-conversation-button",
-  );
-  const sessionsToggle = requiredElement<HTMLButtonElement>("sessions-toggle");
   const sessionsPanel = requiredElement<HTMLDetailsElement>("sessions-panel");
   const sessionsClose = requiredElement<HTMLButtonElement>("sessions-close");
   const sessionNewButton =
@@ -87,8 +103,6 @@ export function mountChatView(controller: WebviewController) {
   const sessionRenameInput = requiredElement<HTMLInputElement>(
     "session-rename-input",
   );
-  const settingsToggle = requiredElement<HTMLButtonElement>("settings-toggle");
-  const inspectorToggle = requiredElement<HTMLButtonElement>("inspector-toggle");
   const settingsPanel = requiredElement<HTMLDetailsElement>("settings-panel");
   const inspectorPanel = requiredElement<HTMLDetailsElement>("inspector");
   const settingsClose = requiredElement<HTMLButtonElement>("settings-close");
@@ -102,7 +116,6 @@ export function mountChatView(controller: WebviewController) {
     requiredElement<HTMLElement>("settings-inference");
   const settingsStoragePanel = requiredElement<HTMLElement>("settings-storage");
   const inspectorClose = requiredElement<HTMLButtonElement>("inspector-close");
-  const connectionStatus = requiredElement<HTMLDivElement>("connection-status");
   const executionStatus = requiredElement<HTMLLIElement>("execution-status");
   const executionState = requiredElement<HTMLSpanElement>("execution-state");
   const agentStatus = requiredElement<HTMLSpanElement>("agent-status");
@@ -124,7 +137,8 @@ export function mountChatView(controller: WebviewController) {
   );
   const iterationsSetting =
     requiredElement<HTMLLabelElement>("iterations-setting");
-  const reasoningEffort = requiredElement<HTMLSelectElement>("reasoning-effort");
+  const reasoningEffort =
+    requiredElement<HTMLSelectElement>("reasoning-effort");
   const systemPrompt = requiredElement<HTMLTextAreaElement>("system-prompt");
   const historyEnabled = requiredElement<HTMLInputElement>("history-enabled");
   const storageModeDefault = requiredElement<HTMLInputElement>(
@@ -151,8 +165,10 @@ export function mountChatView(controller: WebviewController) {
   );
   const inspectorContent = requiredElement<HTMLPreElement>("inspector-content");
   const inspectorMetrics = requiredElement<HTMLPreElement>("inspector-metrics");
-  const inspectorTimeline = requiredElement<HTMLPreElement>("inspector-timeline");
-  const contextAllocation = requiredElement<HTMLPreElement>("context-allocation");
+  const inspectorTimeline =
+    requiredElement<HTMLPreElement>("inspector-timeline");
+  const contextAllocation =
+    requiredElement<HTMLPreElement>("context-allocation");
   const contextMemoryStatus = requiredElement<HTMLParagraphElement>(
     "context-memory-status",
   );
@@ -181,29 +197,34 @@ export function mountChatView(controller: WebviewController) {
   );
   const contextEstimate = requiredElement<HTMLSpanElement>("context-estimate");
   const mentionMenu = requiredElement<HTMLDivElement>("mention-menu");
-  const modelCapabilitiesElement =
-    requiredElement<HTMLDivElement>("model-capabilities");
 
   contextLength.value = String(controller.state.numCtx);
   temperatureInput.value =
-    controller.state.temperature === undefined ? "" : String(controller.state.temperature);
+    controller.state.temperature === undefined
+      ? ""
+      : String(controller.state.temperature);
   maxOutput.value =
-    controller.state.numPredict === undefined ? "" : String(controller.state.numPredict);
+    controller.state.numPredict === undefined
+      ? ""
+      : String(controller.state.numPredict);
   maxIterations.value = String(controller.state.maxIterations);
   autoCompactContext.checked = controller.state.autoCompactContext !== false;
   compactionThreshold.value = String(
-    controller.state.contextCompactionThreshold ?? DEFAULT_CHAT_PREFERENCES.contextCompactionThreshold,
+    controller.state.contextCompactionThreshold ??
+      DEFAULT_CHAT_PREFERENCES.contextCompactionThreshold,
   );
   reservedOutputTokens.value = String(
-    controller.state.reservedOutputTokens ?? DEFAULT_CHAT_PREFERENCES.reservedOutputTokens,
+    controller.state.reservedOutputTokens ??
+      DEFAULT_CHAT_PREFERENCES.reservedOutputTokens,
   );
   summaryTokenBudget.value = String(
-    controller.state.summaryTokenBudget ?? DEFAULT_CHAT_PREFERENCES.summaryTokenBudget,
+    controller.state.summaryTokenBudget ??
+      DEFAULT_CHAT_PREFERENCES.summaryTokenBudget,
   );
   reasoningEffort.value = controller.state.reasoningEffort ?? "";
   systemPrompt.value = controller.state.systemPrompt;
   historyEnabled.checked = controller.state.historyEnabled;
-  modeSelect.value = controller.state.mode;
+  header.setMode(controller.state.mode);
 
   function requiredElement<T extends HTMLElement>(id: string): T {
     const element = document.getElementById(id);
@@ -226,24 +247,31 @@ export function mountChatView(controller: WebviewController) {
       return;
     }
     const preferences: ChatPreferences = {
-      ...(controller.state.selectedModel ? { selectedModel: controller.state.selectedModel } : {}),
+      ...(controller.state.selectedModel
+        ? { selectedModel: controller.state.selectedModel }
+        : {}),
       mode: controller.state.mode,
       systemPrompt: controller.state.systemPrompt,
       numCtx: controller.state.numCtx,
       ...(controller.state.temperature === undefined
         ? {}
         : { temperature: controller.state.temperature }),
-      ...(controller.state.numPredict === undefined ? {} : { numPredict: controller.state.numPredict }),
+      ...(controller.state.numPredict === undefined
+        ? {}
+        : { numPredict: controller.state.numPredict }),
       ...(controller.state.reasoningEffort === undefined
         ? {}
         : { reasoningEffort: controller.state.reasoningEffort }),
       autoCompactContext: controller.state.autoCompactContext !== false,
       contextCompactionThreshold:
-        controller.state.contextCompactionThreshold ?? DEFAULT_CHAT_PREFERENCES.contextCompactionThreshold,
+        controller.state.contextCompactionThreshold ??
+        DEFAULT_CHAT_PREFERENCES.contextCompactionThreshold,
       reservedOutputTokens:
-        controller.state.reservedOutputTokens ?? DEFAULT_CHAT_PREFERENCES.reservedOutputTokens,
+        controller.state.reservedOutputTokens ??
+        DEFAULT_CHAT_PREFERENCES.reservedOutputTokens,
       summaryTokenBudget:
-        controller.state.summaryTokenBudget ?? DEFAULT_CHAT_PREFERENCES.summaryTokenBudget,
+        controller.state.summaryTokenBudget ??
+        DEFAULT_CHAT_PREFERENCES.summaryTokenBudget,
       historyEnabled: controller.state.historyEnabled,
       maxIterations: controller.state.maxIterations,
     };
@@ -255,29 +283,12 @@ export function mountChatView(controller: WebviewController) {
 
   function setStatus(nextStatus: ChatStatus, message?: string): void {
     controller.state.status = nextStatus;
-    connectionStatus.className = `status status--${nextStatus}`;
-    if (message) {
-      connectionStatus.title = message;
-    } else {
-      connectionStatus.removeAttribute("title");
-    }
-    const labels: Record<ChatStatus, string> = {
-      connecting: "Connecting to Ollama...",
-      disconnected: "Ollama is not available",
-      ready: "Connected",
-      generating: controller.state.activeMode === "agent" ? "Agent working..." : "Generating...",
-      error: "Ollama error",
-    };
-    connectionStatus.textContent = message
-      ? `${labels[nextStatus]}: ${message}`
-      : labels[nextStatus];
+    header.setStatus(nextStatus, controller.state.activeMode, message);
     updateControls();
   }
 
   function showSessionError(message: string): void {
-    connectionStatus.className = "status status--error";
-    connectionStatus.textContent = message;
-    connectionStatus.title = message;
+    header.showSessionError(message);
     updateControls();
   }
 
@@ -298,14 +309,19 @@ export function mountChatView(controller: WebviewController) {
   function updateControls(): void {
     const generating = controller.state.activeRequestId !== null;
     const requestBusy = generating || controller.state.status === "generating";
-    const readOnly = controller.state.sessionReadOnly || !controller.state.sessionStorage.available;
-    const hasModel = controller.state.models.some((model) => model.name === modelSelect.value);
+    const readOnly =
+      controller.state.sessionReadOnly ||
+      !controller.state.sessionStorage.available;
+    const hasModel = controller.state.models.some(
+      (model) => model.name === header.selectedModel,
+    );
     const contextOverBudget = updateContextEstimate();
     const imageCapabilityMissing =
-      controller.state.pendingAttachments.some((item) => item.kind === "image") &&
-      controller.state.modelCapabilities.vision !== true;
+      controller.state.pendingAttachments.some(
+        (item) => item.kind === "image",
+      ) && controller.state.modelCapabilities.vision !== true;
     const agentToolsUnsupported =
-      modeSelect.value === "agent" &&
+      header.selectedMode === "agent" &&
       controller.state.modelCapabilities.status === "known" &&
       controller.state.modelCapabilities.toolCalling === false;
     contextEstimate.classList.toggle(
@@ -322,9 +338,7 @@ export function mountChatView(controller: WebviewController) {
         "Agent mode requires a model that supports tool calling.";
     }
     messageInput.disabled = readOnly;
-    modelSelect.disabled = requestBusy || readOnly;
-    modeSelect.disabled = requestBusy || readOnly;
-    refreshButton.disabled = requestBusy || readOnly;
+    header.setDisabled(requestBusy, readOnly);
     contextLength.disabled = requestBusy || readOnly;
     temperatureInput.disabled = requestBusy || readOnly;
     maxOutput.disabled = requestBusy || readOnly;
@@ -347,16 +361,22 @@ export function mountChatView(controller: WebviewController) {
     const draftMode = sessionStorageDraft.mode;
     storageChange.disabled =
       storageBusy ||
-      !sessionStorageDraftNeedsApply(sessionStorageDraft, controller.state.sessionStorage);
+      !sessionStorageDraftNeedsApply(
+        sessionStorageDraft,
+        controller.state.sessionStorage,
+      );
     storageChange.textContent =
       !controller.state.sessionStorage.available &&
-      draftMode === (controller.state.sessionStorage.isDefault ? "default" : "custom") &&
+      draftMode ===
+        (controller.state.sessionStorage.isDefault ? "default" : "custom") &&
       (draftMode === "default" ||
-        sessionStorageDraft.customPath.trim() === controller.state.sessionStorage.path)
+        sessionStorageDraft.customPath.trim() ===
+          controller.state.sessionStorage.path)
         ? "Retry Storage"
         : "Apply Storage Changes";
     storageReset.disabled = storageBusy || draftMode === "default";
-    storageOpen.disabled = storageBusy || !controller.state.sessionStorage.available;
+    storageOpen.disabled =
+      storageBusy || !controller.state.sessionStorage.available;
     storageBrowse.disabled = storageBusy || draftMode !== "custom";
     storagePath.disabled = storageBusy || draftMode !== "custom";
     storageModeDefault.disabled = storageBusy;
@@ -366,7 +386,7 @@ export function mountChatView(controller: WebviewController) {
       String(storageOperationPending),
     );
     sessionReadOnlyBanner.hidden = !readOnly;
-    iterationsSetting.hidden = modeSelect.value !== "agent";
+    iterationsSetting.hidden = header.selectedMode !== "agent";
     sendButton.disabled = generating
       ? false
       : readOnly ||
@@ -381,7 +401,7 @@ export function mountChatView(controller: WebviewController) {
       ? controller.state.activeMode === "agent"
         ? "Stop agent"
         : "Stop generation"
-      : modeSelect.value === "agent"
+      : header.selectedMode === "agent"
         ? "Run agent"
         : "Send message";
     const iconPath = document.createElementNS(
@@ -396,7 +416,6 @@ export function mountChatView(controller: WebviewController) {
     sendButton.classList.toggle("send-button--stop", generating);
     sendButton.title = sendLabel;
     sendButton.setAttribute("aria-label", sendLabel);
-    newConversationButton.disabled = requestBusy;
     sessionNewButton.disabled = requestBusy;
     for (const button of chatForm.querySelectorAll<HTMLButtonElement>(
       "[data-attachment-action]",
@@ -450,7 +469,8 @@ export function mountChatView(controller: WebviewController) {
     message?: string,
     info?: SessionStorageInfo,
   ): void {
-    storageOperationPending = operation === "started" || operation === "progress";
+    storageOperationPending =
+      operation === "started" || operation === "progress";
     storageOperationStatus.hidden = !message && operation !== "started";
     storageOperationStatus.textContent =
       message ?? (operation === "started" ? "Applying storage changes…" : "");
@@ -562,7 +582,7 @@ export function mountChatView(controller: WebviewController) {
             type: "switchSession",
             sessionId: session.id,
           });
-          setAuxiliaryPanel(sessionsPanel, sessionsToggle, false);
+          setAuxiliaryPanel("sessions", false);
         });
         item.append(button, createSessionMenu(session));
         sessionList.append(item);
@@ -631,7 +651,8 @@ export function mountChatView(controller: WebviewController) {
     remove.disabled =
       Boolean(session.readOnly) ||
       (session.id === controller.state.currentSessionId &&
-        (controller.state.activeRequestId !== null || controller.state.status === "generating"));
+        (controller.state.activeRequestId !== null ||
+          controller.state.status === "generating"));
     remove.addEventListener("click", () => {
       menu.open = false;
       controller.send({
@@ -645,25 +666,50 @@ export function mountChatView(controller: WebviewController) {
   }
 
   function requestNewSession(): void {
-    setAuxiliaryPanel(sessionsPanel, sessionsToggle, false);
+    setAuxiliaryPanel("sessions", false);
     controller.send({ type: "newConversation" });
   }
 
-  function setAuxiliaryPanel(
-    panel: HTMLDetailsElement,
-    toggle: HTMLButtonElement,
-    open: boolean,
-  ): void {
-    panel.open = open;
-    toggle.setAttribute("aria-expanded", String(open));
+  const auxiliaryPanels = {
+    sessions: sessionsPanel,
+    settings: settingsPanel,
+    inspector: inspectorPanel,
+  };
+
+  function setAuxiliaryPanel(panel: HeaderPanel, open: boolean): void {
+    auxiliaryPanels[panel].open = open;
+    header.setPanelExpanded(panel, open);
+  }
+
+  function toggleAuxiliaryPanel(panel: HeaderPanel): void {
+    const open = !auxiliaryPanels[panel].open;
+    setAuxiliaryPanel(panel, open);
+    if (!open) {
+      return;
+    }
+
+    for (const other of ["sessions", "settings", "inspector"] as const) {
+      if (other !== panel) {
+        setAuxiliaryPanel(other, false);
+      }
+    }
+    if (panel === "sessions") {
+      controller.send({ type: "listSessions" });
+    }
   }
 
   function selectSettingsTab(tab: "inference" | "storage"): void {
     const inferenceSelected = tab === "inference";
-    settingsInferenceTab.setAttribute("aria-selected", String(inferenceSelected));
+    settingsInferenceTab.setAttribute(
+      "aria-selected",
+      String(inferenceSelected),
+    );
     settingsInferenceTab.tabIndex = inferenceSelected ? 0 : -1;
     settingsInferencePanel.hidden = !inferenceSelected;
-    settingsStorageTab.setAttribute("aria-selected", String(!inferenceSelected));
+    settingsStorageTab.setAttribute(
+      "aria-selected",
+      String(!inferenceSelected),
+    );
     settingsStorageTab.tabIndex = inferenceSelected ? -1 : 0;
     settingsStoragePanel.hidden = inferenceSelected;
   }
@@ -694,7 +740,7 @@ export function mountChatView(controller: WebviewController) {
       restoreLatestCopyButton();
       item.dataset.rawMarkdown = text;
       latestAssistantItem = item;
-      const modelName = controller.state.selectedModel || modelSelect.value;
+      const modelName = controller.state.selectedModel || header.selectedModel;
       if (modelName) {
         const modelLabel = document.createElement("div");
         modelLabel.className = "message__model";
@@ -885,7 +931,10 @@ export function mountChatView(controller: WebviewController) {
         remove.className = "attachment-chip__remove";
         remove.textContent = "×";
         remove.title = `Remove ${reference.name}`;
-        remove.setAttribute("aria-label", `Remove attachment ${reference.name}`);
+        remove.setAttribute(
+          "aria-label",
+          `Remove attachment ${reference.name}`,
+        );
         remove.addEventListener("click", () => {
           controller.send({
             type: "removePendingAttachment",
@@ -901,7 +950,8 @@ export function mountChatView(controller: WebviewController) {
 
   function renderPendingAttachments(): void {
     pendingAttachmentsElement.replaceChildren();
-    pendingAttachmentsElement.hidden = controller.state.pendingAttachments.length === 0;
+    pendingAttachmentsElement.hidden =
+      controller.state.pendingAttachments.length === 0;
     if (controller.state.pendingAttachments.length > 0) {
       pendingAttachmentsElement.append(
         createAttachmentChips(controller.state.pendingAttachments, true),
@@ -1050,31 +1100,21 @@ export function mountChatView(controller: WebviewController) {
     const estimatedTokens = Math.ceil(promptBytes / 3) + attachmentsCost;
     const outputReserve = Math.max(
       512,
-      Math.min(controller.state.numPredict ?? 512, Math.floor(controller.state.numCtx / 2)),
+      Math.min(
+        controller.state.numPredict ?? 512,
+        Math.floor(controller.state.numCtx / 2),
+      ),
     );
-    const availableTokens = Math.max(0, controller.state.numCtx - outputReserve);
+    const availableTokens = Math.max(
+      0,
+      controller.state.numCtx - outputReserve,
+    );
     const overBudget = estimatedTokens > availableTokens;
     contextEstimate.textContent = `New turn ~${estimatedTokens.toLocaleString()} / ${availableTokens.toLocaleString()} tokens`;
     contextEstimate.title =
       "Approximate estimate for this message and attached context; image use varies by model and dimensions. Older history may be trimmed.";
     contextEstimate.classList.toggle("context-estimate--warning", overBudget);
     return overBudget;
-  }
-
-  function modelCapabilitySummary(): string {
-    if (controller.state.modelCapabilities.status === "unknown") {
-      return "Capabilities: unknown";
-    }
-    const label = (name: string, value: boolean | undefined): string =>
-      `${name} ${value === true ? "yes" : value === false ? "no" : "?"}`;
-    return [
-      "Capabilities:",
-      label("completion", controller.state.modelCapabilities.completion),
-      label("vision", controller.state.modelCapabilities.vision),
-      label("tools", controller.state.modelCapabilities.toolCalling),
-      label("thinking", controller.state.modelCapabilities.thinking),
-      label("embeddings", controller.state.modelCapabilities.embeddings),
-    ].join(" · ");
   }
 
   function scheduleStreamRender(): void {
@@ -1088,7 +1128,10 @@ export function mountChatView(controller: WebviewController) {
   }
 
   function renderStreamedAssistant(): void {
-    if (!controller.state.streamedContent && !controller.state.streamedThinking) {
+    if (
+      !controller.state.streamedContent &&
+      !controller.state.streamedThinking
+    ) {
       return;
     }
     if (!activeAssistantItem) {
@@ -1109,7 +1152,8 @@ export function mountChatView(controller: WebviewController) {
       renderMarkdown(content, controller.state.streamedContent, copyText);
     }
     if (latestAssistantCopyButton) {
-      latestAssistantCopyButton.disabled = controller.state.streamedContent.length === 0;
+      latestAssistantCopyButton.disabled =
+        controller.state.streamedContent.length === 0;
     }
   }
 
@@ -1171,7 +1215,8 @@ export function mountChatView(controller: WebviewController) {
       );
     const anchor = assistantFollowsUser ? latestAssistantItem : latestUserItem;
     const hasAnchor = anchor !== null && messageList.contains(anchor);
-    const isVisible = hasAnchor && !(executionState.hidden && agentStatus.hidden);
+    const isVisible =
+      hasAnchor && !(executionState.hidden && agentStatus.hidden);
     executionStatus.hidden = !isVisible;
     if (
       anchor &&
@@ -1268,40 +1313,31 @@ export function mountChatView(controller: WebviewController) {
     updateExecutionState(inspector.phase);
   }
 
-  function renderStateSnapshot(snapshot: WebviewStateSnapshot, previousSessionId: string): void {
+  function renderStateSnapshot(
+    snapshot: WebviewStateSnapshot,
+    previousSessionId: string,
+  ): void {
     cancelStreamRender();
     if (previousSessionId !== snapshot.currentSessionId) {
       attachmentPreviews.clear();
     }
-    modelCapabilitiesElement.textContent = modelCapabilitySummary();
-    modelCapabilitiesElement.title = modelCapabilitiesElement.textContent;
+    header.setCapabilities(controller.state.modelCapabilities);
     renderSessionStorage(controller.state.sessionStorage);
     contextLength.value = String(controller.state.numCtx);
     temperatureInput.value =
-      controller.state.temperature === undefined ? "" : String(controller.state.temperature);
+      controller.state.temperature === undefined
+        ? ""
+        : String(controller.state.temperature);
     maxOutput.value =
-      controller.state.numPredict === undefined ? "" : String(controller.state.numPredict);
+      controller.state.numPredict === undefined
+        ? ""
+        : String(controller.state.numPredict);
     maxIterations.value = String(controller.state.maxIterations);
     reasoningEffort.value = controller.state.reasoningEffort ?? "";
     systemPrompt.value = controller.state.systemPrompt;
     historyEnabled.checked = controller.state.historyEnabled;
-    modeSelect.value = controller.state.mode;
-    modelSelect.replaceChildren();
-    if (controller.state.models.length === 0) {
-      modelSelect.add(new Option("No models installed", ""));
-    } else {
-      for (const model of controller.state.models) {
-        modelSelect.add(new Option(model.name, model.name));
-      }
-      if (
-        controller.state.selectedModel &&
-        controller.state.models.some((model) => model.name === controller.state.selectedModel)
-      ) {
-        modelSelect.value = controller.state.selectedModel;
-      } else {
-        modelSelect.value = controller.state.models[0].name;
-      }
-    }
+    header.setMode(controller.state.mode);
+    header.setModels(controller.state.models, controller.state.selectedModel);
 
     restoreLatestCopyButton();
     messageList.replaceChildren();
@@ -1342,7 +1378,10 @@ export function mountChatView(controller: WebviewController) {
         execution.phase === "cancelled" ||
         execution.phase === "failed")
     ) {
-      if (controller.state.streamedContent || controller.state.streamedThinking) {
+      if (
+        controller.state.streamedContent ||
+        controller.state.streamedThinking
+      ) {
         activeAssistantItem = appendMessage(
           "assistant",
           controller.state.streamedContent,
@@ -1352,7 +1391,8 @@ export function mountChatView(controller: WebviewController) {
     }
     if (controller.state.activeInspector) {
       if (!execution) {
-        inspectorContent.textContent = "The exact request payload was not persisted.";
+        inspectorContent.textContent =
+          "The exact request payload was not persisted.";
       }
       renderInspector(controller.state.activeInspector);
     } else if (
@@ -1384,7 +1424,9 @@ export function mountChatView(controller: WebviewController) {
             : "idle",
       );
     }
-    agentStatus.hidden = !controller.state.activeRequestId || controller.state.activeMode !== "agent";
+    agentStatus.hidden =
+      !controller.state.activeRequestId ||
+      controller.state.activeMode !== "agent";
     placeExecutionStatus();
     approvalPanel.update(controller.state.activeApproval);
     if (snapshot.sessionStorage.available) {
@@ -1399,7 +1441,10 @@ export function mountChatView(controller: WebviewController) {
     scrollToLatest();
   }
 
-  function handleResponse(data: ExtensionResponse, previousState: ChatViewState): void {
+  function handleResponse(
+    data: ExtensionResponse,
+    previousState: ChatViewState,
+  ): void {
     if (data.type === "stateSync" || data.type === "sessionLoaded") {
       renderStateSnapshot(data.state, previousState.currentSessionId);
     } else if (data.type === "sessionStorageInfo") {
@@ -1449,14 +1494,16 @@ export function mountChatView(controller: WebviewController) {
         renderMentionSuggestions();
       }
     } else if (data.type === "modelCapabilities") {
-      if (data.model === modelSelect.value) {
+      if (data.model === header.selectedModel) {
         controller.state.modelCapabilities = data.capabilities;
-        modelCapabilitiesElement.textContent = modelCapabilitySummary();
-        modelCapabilitiesElement.title = modelCapabilitiesElement.textContent;
+        header.setCapabilities(controller.state.modelCapabilities);
         updateControls();
       }
     } else if (data.type === "inspectorUpdate") {
-      if (data.requestId === controller.state.activeInspectorRequestId && controller.state.activeInspector) {
+      if (
+        data.requestId === controller.state.activeInspectorRequestId &&
+        controller.state.activeInspector
+      ) {
         renderInspector(controller.state.activeInspector);
       }
     } else if (data.type === "status") {
@@ -1470,27 +1517,16 @@ export function mountChatView(controller: WebviewController) {
           typeof model.size === "number" &&
           typeof model.modifiedAt === "string",
       );
-      modelSelect.replaceChildren();
-      if (controller.state.models.length === 0) {
-        modelSelect.add(new Option("No models installed", ""));
-      } else {
-        for (const model of controller.state.models) {
-          modelSelect.add(new Option(model.name, model.name));
-        }
-        if (
-          controller.state.selectedModel &&
-          controller.state.models.some((model) => model.name === controller.state.selectedModel)
-        ) {
-          modelSelect.value = controller.state.selectedModel;
-        } else {
-          modelSelect.value = controller.state.models[0].name;
-          controller.state.selectedModel = controller.state.models[0].name;
+      const selected = header.setModels(
+        controller.state.models,
+        controller.state.selectedModel,
+      );
+      if (selected) {
+        if (selected !== controller.state.selectedModel) {
+          controller.state.selectedModel = selected;
           saveState();
         }
-        controller.send({
-          type: "getModelCapabilities",
-          model: modelSelect.value,
-        });
+        controller.send({ type: "getModelCapabilities", model: selected });
       }
       updateControls();
     } else if (data.type === "chatChunk") {
@@ -1660,45 +1696,26 @@ export function mountChatView(controller: WebviewController) {
     }
   });
 
-  modelSelect.addEventListener("change", () => {
+  function changeModel(model: string): void {
     controller.state.selectedModel =
-      modelSelect.value &&
-      controller.state.models.some((model) => model.name === modelSelect.value)
-        ? modelSelect.value
+      model && controller.state.models.some((item) => item.name === model)
+        ? model
         : undefined;
     saveState();
-    if (modelSelect.value) {
+    if (model) {
       controller.state.modelCapabilities = { status: "unknown" };
-      modelCapabilitiesElement.textContent = modelCapabilitySummary();
-      controller.send({
-        type: "getModelCapabilities",
-        model: modelSelect.value,
-      });
+      header.setCapabilities(controller.state.modelCapabilities, false);
+      controller.send({ type: "getModelCapabilities", model });
     }
     updateControls();
-  });
+  }
 
-  modeSelect.addEventListener("change", () => {
-    controller.state.mode = modeSelect.value === "agent" ? "agent" : "chat";
-    controller.state.activeMode = controller.state.mode;
+  function changeMode(mode: ChatMode): void {
+    controller.state.mode = mode;
+    controller.state.activeMode = mode;
     saveState();
     updateControls();
-  });
-
-  refreshButton.addEventListener("click", () => {
-    modelMenu.open = false;
-    controller.send({ type: "getModels" });
-  });
-
-  sessionsToggle.addEventListener("click", () => {
-    const open = !sessionsPanel.open;
-    setAuxiliaryPanel(sessionsPanel, sessionsToggle, open);
-    if (open) {
-      setAuxiliaryPanel(settingsPanel, settingsToggle, false);
-      setAuxiliaryPanel(inspectorPanel, inspectorToggle, false);
-      controller.send({ type: "listSessions" });
-    }
-  });
+  }
 
   sessionSearch.addEventListener("input", () => {
     sessionSearchQuery = sessionSearch.value;
@@ -1750,36 +1767,21 @@ export function mountChatView(controller: WebviewController) {
       event.preventDefault();
       const next = name === "inference" ? "storage" : "inference";
       selectSettingsTab(next);
-      (next === "inference" ? settingsInferenceTab : settingsStorageTab).focus();
+      (next === "inference"
+        ? settingsInferenceTab
+        : settingsStorageTab
+      ).focus();
     });
   }
 
-  settingsToggle.addEventListener("click", () => {
-    const open = !settingsPanel.open;
-    setAuxiliaryPanel(settingsPanel, settingsToggle, open);
-    if (open) {
-      setAuxiliaryPanel(sessionsPanel, sessionsToggle, false);
-      setAuxiliaryPanel(inspectorPanel, inspectorToggle, false);
-    }
-  });
-
-  inspectorToggle.addEventListener("click", () => {
-    const open = !inspectorPanel.open;
-    setAuxiliaryPanel(inspectorPanel, inspectorToggle, open);
-    if (open) {
-      setAuxiliaryPanel(sessionsPanel, sessionsToggle, false);
-      setAuxiliaryPanel(settingsPanel, settingsToggle, false);
-    }
-  });
-
   sessionsClose.addEventListener("click", () =>
-    setAuxiliaryPanel(sessionsPanel, sessionsToggle, false),
+    setAuxiliaryPanel("sessions", false),
   );
   settingsClose.addEventListener("click", () =>
-    setAuxiliaryPanel(settingsPanel, settingsToggle, false),
+    setAuxiliaryPanel("settings", false),
   );
   inspectorClose.addEventListener("click", () =>
-    setAuxiliaryPanel(inspectorPanel, inspectorToggle, false),
+    setAuxiliaryPanel("inspector", false),
   );
 
   sendButton.addEventListener("click", (event) => {
@@ -1793,7 +1795,6 @@ export function mountChatView(controller: WebviewController) {
     });
   });
 
-  newConversationButton.addEventListener("click", requestNewSession);
   sessionNewButton.addEventListener("click", requestNewSession);
 
   attachmentMenu.addEventListener("click", (event) => {
@@ -1801,7 +1802,9 @@ export function mountChatView(controller: WebviewController) {
     if (!(target instanceof Element)) {
       return;
     }
-    const button = target.closest<HTMLButtonElement>("[data-attachment-action]");
+    const button = target.closest<HTMLButtonElement>(
+      "[data-attachment-action]",
+    );
     const action = button?.dataset.attachmentAction;
     if (
       action !== "attachFiles" &&
@@ -1863,7 +1866,9 @@ export function mountChatView(controller: WebviewController) {
       });
     } catch (error) {
       showAttachmentError(
-        error instanceof Error ? error.message : "Unable to read dropped files.",
+        error instanceof Error
+          ? error.message
+          : "Unable to read dropped files.",
       );
     }
   }
@@ -1914,7 +1919,8 @@ export function mountChatView(controller: WebviewController) {
   });
 
   maxIterations.addEventListener("change", () => {
-    controller.state.maxIterations = readNumber(maxIterations, 1, 16, true) ?? 8;
+    controller.state.maxIterations =
+      readNumber(maxIterations, 1, 16, true) ?? 8;
     maxIterations.value = String(controller.state.maxIterations);
     saveState();
   });
@@ -1946,7 +1952,10 @@ export function mountChatView(controller: WebviewController) {
     renderSessionStorageDraft();
   });
   storageModeCustom.addEventListener("change", () => {
-    sessionStorageDraft = updateSessionStorageMode(sessionStorageDraft, "custom");
+    sessionStorageDraft = updateSessionStorageMode(
+      sessionStorageDraft,
+      "custom",
+    );
     renderSessionStorageDraft();
   });
   storagePath.addEventListener("input", () => {
@@ -1985,8 +1994,10 @@ export function mountChatView(controller: WebviewController) {
     if (
       controller.state.status !== "ready" ||
       controller.state.activeRequestId ||
-      !modelSelect.value ||
-      !controller.state.models.some((model) => model.name === modelSelect.value)
+      !header.selectedModel ||
+      !controller.state.models.some(
+        (model) => model.name === header.selectedModel,
+      )
     ) {
       return;
     }
@@ -1994,14 +2005,13 @@ export function mountChatView(controller: WebviewController) {
     if (!text && controller.state.pendingAttachments.length === 0) {
       return;
     }
-    const attachmentIds = controller.state.pendingAttachments.map((item) => item.id);
+    const attachmentIds = controller.state.pendingAttachments.map(
+      (item) => item.id,
+    );
     const submittedAttachments = [...controller.state.pendingAttachments];
 
     const requestId = createRequestId();
-    controller.beginRequest(
-      requestId,
-      modeSelect.value === "agent" ? "agent" : "chat",
-    );
+    controller.beginRequest(requestId, header.selectedMode);
     activeAssistantItem = null;
     messageInput.value = "";
     resizeMessageInput();
@@ -2016,14 +2026,24 @@ export function mountChatView(controller: WebviewController) {
           ? { attachments: submittedAttachments }
           : {}),
       });
-      appendMessage("user", text, "", undefined, undefined, submittedAttachments);
+      appendMessage(
+        "user",
+        text,
+        "",
+        undefined,
+        undefined,
+        submittedAttachments,
+      );
       const messages: ConversationMessage[] = [];
       if (controller.state.systemPrompt.trim()) {
-        messages.push({ role: "system", content: controller.state.systemPrompt.trim() });
+        messages.push({
+          role: "system",
+          content: controller.state.systemPrompt.trim(),
+        });
       }
       messages.push({ role: "user", content: text });
       const payload: ChatRequestPayload = {
-        model: modelSelect.value,
+        model: header.selectedModel,
         messages,
         stream: true,
         options: {
@@ -2054,14 +2074,24 @@ export function mountChatView(controller: WebviewController) {
           ? { attachments: submittedAttachments }
           : {}),
       });
-      appendMessage("user", text, "", undefined, undefined, submittedAttachments);
+      appendMessage(
+        "user",
+        text,
+        "",
+        undefined,
+        undefined,
+        submittedAttachments,
+      );
       const messages: AgentMessage[] = [];
       if (controller.state.systemPrompt.trim()) {
-        messages.push({ role: "system", content: controller.state.systemPrompt.trim() });
+        messages.push({
+          role: "system",
+          content: controller.state.systemPrompt.trim(),
+        });
       }
       messages.push({ role: "user", content: text });
       const payload: AgentPayload = {
-        model: modelSelect.value,
+        model: header.selectedModel,
         messages,
         stream: true,
         options: {
@@ -2088,5 +2118,11 @@ export function mountChatView(controller: WebviewController) {
     }
   });
 
-  return { handleResponse, dispose: approvalPanel.dispose };
+  return {
+    handleResponse,
+    dispose(): void {
+      header.dispose();
+      approvalPanel.dispose();
+    },
+  };
 }
