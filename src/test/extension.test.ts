@@ -40,7 +40,7 @@ import {
   synchronizeSessionStorageDraft,
   updateSessionStorageMode,
   updateSessionStoragePath,
-} from "../chat/sessionStorageDraft";
+} from "../chat/webview/state/sessionStorageDraft";
 import { OllamaService } from "../service/ollama-service";
 import { WorkspaceService } from "../services/WorkspaceService";
 
