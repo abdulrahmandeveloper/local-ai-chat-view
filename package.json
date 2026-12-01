@@ -9,15 +9,56 @@
   "categories": [
     "Other"
   ],
-  "activationEvents": [],
+  "activationEvents": [
+    "onCommand:local-ai-chat-view.helloWorld",
+    "onCommand:local-ai-chat-view.attachFiles",
+    "onCommand:local-ai-chat-view.attachImages",
+    "onCommand:local-ai-chat-view.attachFolder",
+    "onCommand:local-ai-chat-view.attachActiveEditor",
+    "onCommand:local-ai-chat-view.attachSelection",
+    "onCommand:local-ai-chat-view.attachClipboardText"
+  ],
   "main": "./dist/extension.js",
   "contributes": {
     "commands": [
       {
         "command": "local-ai-chat-view.helloWorld",
         "title": "Hello World"
+      },
+      {
+        "command": "local-ai-chat-view.attachFiles",
+        "title": "Local AI: Attach Files"
+      },
+      {
+        "command": "local-ai-chat-view.attachImages",
+        "title": "Local AI: Attach Images"
+      },
+      {
+        "command": "local-ai-chat-view.attachFolder",
+        "title": "Local AI: Attach Folder Tree"
+      },
+      {
+        "command": "local-ai-chat-view.attachActiveEditor",
+        "title": "Local AI: Attach Active Editor"
+      },
+      {
+        "command": "local-ai-chat-view.attachSelection",
+        "title": "Local AI: Attach Selected Text"
+      },
+      {
+        "command": "local-ai-chat-view.attachClipboardText",
+        "title": "Local AI: Attach Clipboard Text"
       }
     ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "local-ai-chat-view.attachSelection",
+          "when": "editorTextFocus",
+          "group": "navigation@9"
+        }
+      ]
+    },
     "viewsContainers": {
       "activitybar": [
         {

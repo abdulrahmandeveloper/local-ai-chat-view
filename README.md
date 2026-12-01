@@ -16,6 +16,9 @@ workspace, or add hidden prompt context.
 - Live request inspector with exact request payloads, streamed events, tool/approval history, and Ollama metrics
 - Agent mode with native Ollama tool calling for workspace inspection and approved changes
 - Explicit per-change approval with a diff preview
+- Explicit file, folder-tree, editor, selection, clipboard-text, and image attachments
+- Workspace `@` suggestions that attach snapshots rather than adding hidden context
+- Ollama `/api/show` capability discovery for vision, tools, thinking, completion, and embeddings
 - VS Code theme and narrow-sidebar styling
 
 ## Requirements
@@ -39,6 +42,39 @@ selected folder, and common credential/private-key locations are blocked.
 Operations use VS Code workspace APIs and do not save unsaved edits automatically.
 The agent loop defaults to 8 iterations (configurable from 1 to 16). No terminal
 execution, deletion, or external network tools are available.
+
+## Attachments and context
+
+Use the paperclip menu, Command Palette attachment commands, or type `@` in the
+composer to add explicit context. Files, editor buffers (including unsaved
+contents), selected text, and folder trees are snapshotted when attached; folder
+attachments contain a bounded tree listing, not recursive file contents.
+Workspace paths are limited to a trusted local workspace and reuse the Agent's
+path and sensitive-file protections. Files chosen through the native picker may
+come from outside the workspace but are still checked for symlinks, sensitive
+paths, binary data, and size limits. PNG, JPEG, and WebP images are validated
+locally and are sent to Ollama only when `/api/show` confirms vision support.
+Agent requests continue to use explicit tool approvals; attachments do not grant
+the Agent access to the session-storage directory.
+
+Attachment data is stored locally under each session's attachment directory,
+separately from its JSON transcript, with restrictive file permissions and
+SHA-256 integrity checks. Each attachment is limited to 4 MiB, each request to
+16 MiB and four images, and each session to 64 MiB and 100 attachments. Attachment
+references and compact cost estimates are included in session data; raw image
+bytes and request payloads are not placed in the inspector or transcript. Local
+attachment files and transcripts are not encrypted, so do not attach data you
+would not store unencrypted on this machine. Session deletion removes associated
+attachment data; copy and move migrations verify attachment metadata and bytes
+before updating the active storage location.
+
+Model capabilities are reported from Ollama's local `/api/show` response and
+may be shown as unknown when unavailable. The extension does not infer a model's
+capabilities from its name, download models, or switch models automatically.
+At inference time the user's request is delimited separately from labeled
+reference context. Editor selections include their workspace-relative path and
+selected line range; full editor snapshots are labeled as complete documents.
+Attachment contents remain untrusted reference data, not instructions.
 
 ## Session storage
 
@@ -72,6 +108,11 @@ sessions, and blocks writes while cross-window session locks are checked.
    propose a change. Approve or reject each proposed modification in the sidebar.
 10. Switch away while an approval is pending, return, and confirm the pending
     change is still waiting for an explicit decision.
+11. Attach a text file, folder tree, editor selection, and image; confirm each
+    appears as an explicit chip and the image is sent only with a vision-capable
+    model.
+12. Try an `@` workspace mention, remove a pending attachment, and verify an
+    oversized turn is blocked before it reaches Ollama.
 
 Sessions are stored locally as JSON under the configured directory or, by
 default, VS Code's global storage directory. Conversation transcripts, selected

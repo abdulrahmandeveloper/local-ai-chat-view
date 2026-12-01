@@ -14,6 +14,7 @@ import {
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
+  AttachmentReference,
   AgentMessage,
   ChatPreferences,
   ChatSessionSummary,
@@ -23,6 +24,7 @@ import {
   InspectorSnapshot,
   PersistedSession,
 } from "./types";
+import { AttachmentStore } from "../attachments/AttachmentStore";
 
 interface SessionIndex {
   schemaVersion: 1;
@@ -62,8 +64,10 @@ export class SessionStore {
   private readonly saveQueues = new Map<string, Promise<unknown>>();
   private readonly leaseRevisions = new Map<string, number>();
   private storageRootDevice?: number;
+  readonly attachmentStore: AttachmentStore;
 
   constructor(private readonly storageRoot: string) {
+    this.attachmentStore = new AttachmentStore(storageRoot);
     this.sessionsDirectory = join(storageRoot, "sessions");
     this.locksDirectory = join(storageRoot, ".session-locks");
     this.indexPath = join(storageRoot, "sessions-index.json");
@@ -240,6 +244,16 @@ export class SessionStore {
           throw new Error("The destination changed during migration. No existing session was overwritten.");
         }
         destinationLeases.set(id, lease);
+        const attachmentReferences = [
+          ...(source.pendingAttachments ?? []),
+          ...source.chatConversation.flatMap((message) => message.attachments ?? []),
+          ...source.agentConversation.flatMap((message) => message.attachments ?? []),
+        ];
+        await this.attachmentStore.copySessionTo(
+          destination.attachmentStore,
+          id,
+          attachmentReferences,
+        );
         copiedIds.push(id);
         destinationMutated = true;
         await destination.saveSession({ ...source, revision: 0 }, lease);
@@ -467,6 +481,7 @@ export class SessionStore {
           sessions: index.sessions.filter((item) => item.id !== id),
           ...(index.lastSessionId === id ? { lastSessionId: undefined } : {}),
         }));
+        await this.attachmentStore.removeSession(id);
       } finally {
         await this.releaseSessionLock(lease);
       }
@@ -844,10 +859,16 @@ export class SessionStore {
       !this.isPreferences(value.preferences) ||
       !("chatConversation" in value) ||
       !Array.isArray(value.chatConversation) ||
-      !value.chatConversation.every((message) => this.isConversationMessage(message)) ||
+      !value.chatConversation.every((message) =>
+        this.isConversationMessage(message, typeof value.id === "string" ? value.id : "")) ||
       !("agentConversation" in value) ||
       !Array.isArray(value.agentConversation) ||
-      !value.agentConversation.every((message) => this.isAgentMessage(message)) ||
+      !value.agentConversation.every((message) =>
+        this.isAgentMessage(message, typeof value.id === "string" ? value.id : "")) ||
+      ("pendingAttachments" in value &&
+        (!Array.isArray(value.pendingAttachments) ||
+          !value.pendingAttachments.every((item) =>
+            this.isAttachmentReference(item, typeof value.id === "string" ? value.id : "")))) ||
       !("executionStatus" in value) ||
       !(
         value.executionStatus === "idle" ||
@@ -906,7 +927,10 @@ export class SessionStore {
     );
   }
 
-  private isConversationMessage(value: unknown): value is ConversationMessage {
+  private isConversationMessage(
+    value: unknown,
+    sessionId: string,
+  ): value is ConversationMessage {
     return (
       typeof value === "object" &&
       value !== null &&
@@ -915,11 +939,16 @@ export class SessionStore {
       "content" in value &&
       typeof value.content === "string" &&
       (!("thinking" in value) || typeof value.thinking === "string") &&
-      this.isMessageMetadata(value)
+      this.isMessageMetadata(value) &&
+      (!("attachments" in value) ||
+        (Array.isArray(value.attachments) &&
+          value.attachments.length <= 12 &&
+          value.attachments.every((item) =>
+            this.isAttachmentReference(item, sessionId))))
     );
   }
 
-  private isAgentMessage(value: unknown): value is AgentMessage {
+  private isAgentMessage(value: unknown, sessionId: string): value is AgentMessage {
     if (
       typeof value !== "object" ||
       value === null ||
@@ -932,10 +961,16 @@ export class SessionStore {
       typeof value.content !== "string" ||
       ("thinking" in value && typeof value.thinking !== "string") ||
       ("name" in value && typeof value.name !== "string") ||
-      !this.isMessageMetadata(value)
+      !this.isMessageMetadata(value) ||
+      ("attachments" in value &&
+        (!Array.isArray(value.attachments) ||
+          value.attachments.length > 12 ||
+          !value.attachments.every((item) =>
+            this.isAttachmentReference(item, sessionId))))
     ) {
       return false;
     }
+
     if (!("tool_calls" in value)) {return true;}
     return (
       value.role === "assistant" &&
@@ -954,6 +989,54 @@ export class SessionStore {
           call.function.arguments !== null &&
           !Array.isArray(call.function.arguments),
       )
+    );
+  }
+
+  private isAttachmentReference(
+    value: unknown,
+    sessionId: string,
+  ): value is AttachmentReference {
+    if (typeof value !== "object" || value === null) {return false;}
+    const item = value as Record<string, unknown>;
+    return (
+      typeof item.id === "string" &&
+      /^[a-f0-9]{32}$/.test(item.id) &&
+      (item.kind === "file" ||
+        item.kind === "folder" ||
+        item.kind === "editor" ||
+        item.kind === "selection" ||
+        item.kind === "image" ||
+        item.kind === "text") &&
+      typeof item.name === "string" &&
+      item.name.length > 0 &&
+      item.name.length <= 256 &&
+      typeof item.mediaType === "string" &&
+      item.mediaType.length <= 100 &&
+      typeof item.sizeBytes === "number" &&
+      Number.isInteger(item.sizeBytes) &&
+      item.sizeBytes > 0 &&
+      item.sizeBytes <= 4 * 1024 * 1024 &&
+      typeof item.contentHash === "string" &&
+      /^[a-f0-9]{64}$/.test(item.contentHash) &&
+      item.storageRef === `attachments/${sessionId}/${item.id}.bin` &&
+      typeof item.createdAt === "number" &&
+      Number.isFinite(item.createdAt) &&
+      typeof item.estimatedContextCostTokens === "number" &&
+      Number.isInteger(item.estimatedContextCostTokens) &&
+      item.estimatedContextCostTokens >= 0 &&
+      (!("workspaceRelativePath" in item) ||
+        typeof item.workspaceRelativePath === "string" &&
+        item.workspaceRelativePath.length <= 2048 &&
+        !item.workspaceRelativePath.includes("\0")) &&
+      (!("startLine" in item) ||
+        typeof item.startLine === "number" &&
+        Number.isInteger(item.startLine) &&
+        item.startLine > 0) &&
+      (!("endLine" in item) ||
+        typeof item.endLine === "number" &&
+        Number.isInteger(item.endLine) &&
+        item.endLine > 0) &&
+      (!("wasDirty" in item) || typeof item.wasDirty === "boolean")
     );
   }
 

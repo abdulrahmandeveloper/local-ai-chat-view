@@ -21,6 +21,7 @@ export interface PreparedWorkspaceChange {
 }
 
 const MAX_FILE_BYTES = 256 * 1024;
+const MAX_ATTACHMENT_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_DIRECTORY_ENTRIES = 100;
 const MAX_SEARCH_RESULTS = 100;
 const SENSITIVE_SEGMENTS = new Set([
@@ -87,6 +88,110 @@ export class WorkspaceService {
       throw new Error(`File exceeds the ${MAX_FILE_BYTES}-byte read limit.`);
     }
     return text;
+  }
+
+  async readAttachmentFile(relativePath: string): Promise<Uint8Array> {
+    const uri = await this.resolvePath(relativePath, true);
+    const stat = await vscode.workspace.fs.stat(uri);
+    if (stat.type & vscode.FileType.Directory) {
+      throw new Error("The requested attachment is a directory.");
+    }
+    if (stat.size > MAX_ATTACHMENT_FILE_BYTES) {
+      throw new Error(`Attachment exceeds the ${MAX_ATTACHMENT_FILE_BYTES}-byte limit.`);
+    }
+    const bytes = await vscode.workspace.fs.readFile(uri);
+    if (bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES) {
+      throw new Error(`Attachment exceeds the ${MAX_ATTACHMENT_FILE_BYTES}-byte limit.`);
+    }
+    return bytes;
+  }
+
+  async readAttachmentFolderTree(
+    relativePath: string,
+    maxDepth = 3,
+    maxEntries = 200,
+  ): Promise<string> {
+    const root = await this.resolvePath(relativePath, true);
+    const rootStat = await vscode.workspace.fs.stat(root);
+    if (!(rootStat.type & vscode.FileType.Directory)) {
+      throw new Error("The selected attachment is not a directory.");
+    }
+    const lines: string[] = [];
+    let remaining = maxEntries;
+    const visit = async (uri: vscode.Uri, prefix: string, depth: number): Promise<void> => {
+      if (remaining <= 0) {return;}
+      const entries = await vscode.workspace.fs.readDirectory(uri);
+      for (const [name, type] of entries) {
+        if (remaining <= 0) {break;}
+        const childPath = path.posix.join(prefix, name);
+        const selectedPath = path.posix.join(relativePath, childPath);
+        if (
+          isSensitiveWorkspacePath(selectedPath) ||
+          this.isExcludedAttachmentPath(selectedPath) ||
+          (type & vscode.FileType.SymbolicLink)
+        ) {
+          continue;
+        }
+        remaining -= 1;
+        const isDirectory = Boolean(type & vscode.FileType.Directory);
+        lines.push(`${"  ".repeat(depth)}${name}${isDirectory ? "/" : ""}`);
+        if (isDirectory && depth < maxDepth) {
+          const child = vscode.Uri.joinPath(uri, name);
+          await this.resolvePath(path.posix.join(relativePath, childPath), true);
+          await visit(child, childPath, depth + 1);
+        }
+      }
+    };
+    await visit(root, "", 0);
+    if (remaining <= 0) {
+      lines.push(`... folder listing truncated at ${maxEntries} entries.`);
+    }
+    return lines.join("\n");
+  }
+
+  async findAttachmentCandidates(query: string): Promise<
+    Array<{ path: string; kind: "file" | "folder" }>
+  > {
+    const normalized = query.trim().replace(/[\\?*{}[\]]/g, "");
+    if (normalized.length > 100 || query.includes("\0")) {
+      throw new Error("Attachment search is limited to 100 characters.");
+    }
+    const pattern = normalized
+      ? `{**/*${normalized}*/**,**/*${normalized}*}`
+      : "**/*";
+    const matches = await vscode.workspace.findFiles(
+      new vscode.RelativePattern(this.rootUri, pattern),
+      this.attachmentExcludeGlob(),
+      100,
+    );
+    const candidates = new Map<string, "file" | "folder">();
+    for (const uri of matches) {
+      const relativePath = path.relative(this.rootPath, uri.fsPath).split(path.sep).join("/");
+      if (isSensitiveWorkspacePath(relativePath)) {continue;}
+      try {
+        await this.resolvePath(relativePath, true);
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          (error.message.includes("Symbolic links are blocked") ||
+            error.message.includes("sensitive workspace paths") ||
+            error.message.includes("does not exist"))
+        ) {
+          continue;
+        }
+        throw error;
+      }
+      candidates.set(relativePath, "file");
+      let parent = path.posix.dirname(relativePath);
+      while (parent !== "." && parent !== "/") {
+        if (!isSensitiveWorkspacePath(parent)) {candidates.set(parent, "folder");}
+        parent = path.posix.dirname(parent);
+      }
+    }
+    return [...candidates.entries()]
+      .filter(([candidate]) => candidate.toLowerCase().includes(normalized.toLowerCase()))
+      .slice(0, 60)
+      .map(([candidate, kind]) => ({ path: candidate, kind }));
   }
 
   async searchFiles(pattern: string): Promise<string> {
@@ -369,28 +474,53 @@ export class WorkspaceService {
   }
 
   private isSensitivePath(value: string): boolean {
-    const segments = value.replace(/\\/g, "/").split("/").filter(Boolean);
-    const normalizedPath = segments.join("/").toLowerCase();
-    if (
-      normalizedPath.includes(".config/gh/") ||
-      normalizedPath.includes(".config/gcloud/") ||
-      normalizedPath.includes(".local/share/keyrings/")
-    ) {
-      return true;
-    }
-    return segments.some((segment) => {
-      const lower = segment.toLowerCase();
-      return (
-        SENSITIVE_SEGMENTS.has(lower) ||
-        [".npmrc", ".pypirc", ".netrc", ".htpasswd"].includes(lower) ||
-        /^\.env(?:\.|$)/i.test(segment) ||
-        /^(?:id_(?:rsa|dsa|ecdsa|ed25519)|private(?:[-_]?key)|credentials?)(?:\..*)?$/i.test(
-          segment,
-        ) ||
-        /\.(?:pem|key|p12|pfx)$/i.test(segment) ||
-        /\.(?:token|secret|credentials|jks|keystore)$/i.test(segment) ||
-        /^secrets?(?:\..*)?$/i.test(segment)
-      );
+    return isSensitiveWorkspacePath(value);
+  }
+
+  private attachmentExcludePatterns(): string[] {
+    const filesExclude = vscode.workspace
+      .getConfiguration("files", this.rootUri)
+      .get<Record<string, boolean>>("exclude", {});
+    const searchExclude = vscode.workspace
+      .getConfiguration("search", this.rootUri)
+      .get<Record<string, boolean>>("exclude", {});
+    const configured = [...Object.entries(filesExclude), ...Object.entries(searchExclude)]
+      .filter(([pattern, enabled]) =>
+        enabled &&
+        pattern.length > 0 &&
+        pattern.length <= 256 &&
+        !/[{},]/.test(pattern),
+      )
+      .map(([pattern]) => pattern.replace(/\\/g, "/"));
+    return [
+      "**/{.git,.ssh,.aws,.azure,.gnupg}/**",
+      ...new Set(configured),
+    ];
+  }
+
+  private attachmentExcludeGlob(): string {
+    const patterns = this.attachmentExcludePatterns();
+    return patterns.length === 1 ? patterns[0] : `{${patterns.join(",")}}`;
+  }
+
+  private isExcludedAttachmentPath(relativePath: string): boolean {
+    const normalized = relativePath.replace(/\\/g, "/");
+    const segments = normalized.split("/").filter(Boolean);
+    return this.attachmentExcludePatterns().some((pattern) => {
+      if (pattern.includes("{") || pattern.includes("}")) {return false;}
+      const expression = pattern
+        .replace(/[.+^$|()]/g, "\\$&")
+        .replace(/\*\*/g, "\u0000")
+        .replace(/\*/g, "[^/]*")
+        .replace(/\?/g, "[^/]")
+        .replace(/\u0000/g, ".*");
+      try {
+        const matcher = new RegExp(`^${expression}$`, "i");
+        return matcher.test(normalized) ||
+          segments.some((_, index) => matcher.test(segments.slice(index).join("/")));
+      } catch {
+        return false;
+      }
     });
   }
 
@@ -473,4 +603,34 @@ export class WorkspaceService {
       throw new Error("Agent cancelled.");
     }
   }
+}
+
+export function isSensitiveWorkspacePath(value: string): boolean {
+  const segments = value.replace(/\\/g, "/").split("/").filter(Boolean);
+  const normalizedSegments = segments.map((segment) => segment.toLowerCase());
+  const hasPath = (...expected: string[]): boolean =>
+    normalizedSegments.some((_, index) =>
+      expected.every((segment, offset) => normalizedSegments[index + offset] === segment),
+    );
+  if (
+    hasPath(".config", "gh") ||
+    hasPath(".config", "gcloud") ||
+    hasPath(".local", "share", "keyrings")
+  ) {
+    return true;
+  }
+  return segments.some((segment) => {
+    const lower = segment.toLowerCase();
+    return (
+      SENSITIVE_SEGMENTS.has(lower) ||
+      [".npmrc", ".pypirc", ".netrc", ".htpasswd"].includes(lower) ||
+      /^\.env(?:\.|$)/i.test(segment) ||
+      /^(?:id_(?:rsa|dsa|ecdsa|ed25519)|private(?:[-_]?key)|credentials?)(?:\..*)?$/i.test(
+        segment,
+      ) ||
+      /\.(?:pem|key|p12|pfx)$/i.test(segment) ||
+      /\.(?:token|secret|credentials|jks|keystore)$/i.test(segment) ||
+      /^secrets?(?:\..*)?$/i.test(segment)
+    );
+  });
 }

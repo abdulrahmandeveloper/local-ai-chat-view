@@ -1,6 +1,7 @@
 export interface ConversationMessage {
   role: "system" | "user" | "assistant";
   content: string;
+  attachments?: AttachmentReference[];
   thinking?: string;
   id?: string;
   timestamp?: number;
@@ -20,6 +21,7 @@ export interface ToolCall {
 export interface AgentMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string;
+  attachments?: AttachmentReference[];
   thinking?: string;
   tool_calls?: ToolCall[];
   name?: string;
@@ -38,9 +40,22 @@ export interface InferenceOptions {
 
 export interface ChatPayload {
   model: string;
+  messages: OllamaChatMessage[];
+  stream: true;
+  options: InferenceOptions;
+}
+
+export interface ChatRequestPayload {
+  model: string;
   messages: ConversationMessage[];
   stream: true;
   options: InferenceOptions;
+}
+
+export interface OllamaChatMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+  images?: string[];
 }
 
 export interface AgentPayload {
@@ -53,10 +68,52 @@ export interface AgentPayload {
 
 export interface OllamaAgentPayload {
   model: string;
-  messages: AgentMessage[];
+  messages: OllamaAgentMessage[];
   stream: true;
   options: InferenceOptions;
   tools: OllamaToolDefinition[];
+}
+
+export interface OllamaAgentMessage extends AgentMessage {
+  images?: string[];
+}
+
+export type AttachmentKind =
+  | "file"
+  | "folder"
+  | "editor"
+  | "selection"
+  | "image"
+  | "text";
+
+export interface AttachmentReference {
+  id: string;
+  kind: AttachmentKind;
+  name: string;
+  mediaType: string;
+  sizeBytes: number;
+  contentHash: string;
+  storageRef: string;
+  createdAt: number;
+  estimatedContextCostTokens: number;
+  workspaceRelativePath?: string;
+  startLine?: number;
+  endLine?: number;
+  wasDirty?: boolean;
+}
+
+export interface WorkspaceAttachmentCandidate {
+  path: string;
+  kind: "file" | "folder";
+}
+
+export interface ModelCapabilities {
+  status: "known" | "unknown";
+  completion?: boolean;
+  vision?: boolean;
+  toolCalling?: boolean;
+  thinking?: boolean;
+  embeddings?: boolean;
 }
 
 export interface OllamaToolDefinition {
@@ -189,6 +246,7 @@ export interface PersistedSession {
   preferences: ChatPreferences;
   chatConversation: ConversationMessage[];
   agentConversation: AgentMessage[];
+  pendingAttachments?: AttachmentReference[];
   executionStatus: SessionExecutionStatus;
   partialExecution?: {
     mode: "chat" | "agent";
@@ -222,6 +280,8 @@ export interface WebviewStateSnapshot {
   status: ChatStatus;
   chatConversation: ConversationMessage[];
   agentConversation: AgentMessage[];
+  pendingAttachments: AttachmentReference[];
+  modelCapabilities?: ModelCapabilities;
   activeExecution?: ActiveExecutionSnapshot;
   pendingApproval?: PendingToolApproval;
   sessionReadOnly: boolean;
@@ -239,8 +299,20 @@ export type WebviewRequest =
   | { type: "getModels" }
   | { type: "listSessions" }
   | { type: "searchSessions"; query: string }
-  | { type: "chat"; requestId: string; payload: ChatPayload }
-  | { type: "agent"; requestId: string; payload: AgentPayload }
+  | { type: "chat"; requestId: string; payload: ChatRequestPayload; attachmentIds: string[] }
+  | { type: "agent"; requestId: string; payload: AgentPayload; attachmentIds: string[] }
+  | { type: "attachFiles" }
+  | { type: "attachImages" }
+  | { type: "attachFolder" }
+  | { type: "attachActiveEditor" }
+  | { type: "attachSelection" }
+  | { type: "attachClipboardText" }
+  | { type: "attachDroppedFiles"; files: Array<{ name: string; mediaType: string; dataBase64: string }> }
+  | { type: "attachWorkspacePath"; candidate: WorkspaceAttachmentCandidate }
+  | { type: "removePendingAttachment"; attachmentId: string }
+  | { type: "loadAttachmentPreview"; attachmentId: string }
+  | { type: "searchWorkspaceAttachments"; query: string }
+  | { type: "getModelCapabilities"; model: string }
   | { type: "switchSession"; sessionId: string }
   | { type: "renameSession"; sessionId: string; title: string }
   | { type: "deleteSession"; sessionId: string }
@@ -298,6 +370,15 @@ export type ExtensionResponse =
   | { type: "chatError"; requestId: string; message: string }
   | { type: "chatCancelled"; requestId: string }
   | { type: "agentStatus"; status: AgentToolStatus }
+  | { type: "attachmentsUpdated"; sessionId: string; attachments: AttachmentReference[] }
+  | { type: "attachmentError"; message: string }
+  | { type: "attachmentPreview"; attachmentId: string; dataUri: string }
+  | {
+      type: "workspaceAttachmentSuggestions";
+      query: string;
+      candidates: WorkspaceAttachmentCandidate[];
+    }
+  | { type: "modelCapabilities"; model: string; capabilities: ModelCapabilities }
   | { type: "toolApproval"; approval: PendingToolApproval }
   | {
       type: "toolResult";

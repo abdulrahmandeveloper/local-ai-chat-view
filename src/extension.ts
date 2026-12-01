@@ -18,6 +18,21 @@ export async function activate(context: vscode.ExtensionContext) {
 		),
 	);
 	context.subscriptions.push({ dispose: () => chatViewProvider?.dispose() });
+	const attachmentCommands = [
+		["local-ai-chat-view.attachFiles", "attachFiles"],
+		["local-ai-chat-view.attachImages", "attachImages"],
+		["local-ai-chat-view.attachFolder", "attachFolder"],
+		["local-ai-chat-view.attachActiveEditor", "attachActiveEditor"],
+		["local-ai-chat-view.attachSelection", "attachSelection"],
+		["local-ai-chat-view.attachClipboardText", "attachClipboardText"],
+	] as const;
+	for (const [command, action] of attachmentCommands) {
+		context.subscriptions.push(
+			vscode.commands.registerCommand(command, async () => {
+				await chatViewProvider?.executeAttachmentCommand(action);
+			}),
+		);
+	}
 
 	// Use the console to output diagnostic information (console.log) and errors (console.error)
 	// This line of code will only be executed once when your extension is activated

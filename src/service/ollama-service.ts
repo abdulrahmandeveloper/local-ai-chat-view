@@ -1,7 +1,8 @@
 import {
   AgentMessage,
   ChatPayload,
-  ConversationMessage,
+  ModelCapabilities,
+  OllamaChatMessage,
   OllamaAgentPayload,
   ToolCall,
 } from "../chat/types";
@@ -135,7 +136,7 @@ export class OllamaService {
 
   createChatPayload(
     model: string,
-    messages: ConversationMessage[],
+    messages: OllamaChatMessage[],
     options: {
       numCtx: number;
       temperature?: number;
@@ -158,12 +159,52 @@ export class OllamaService {
 
     return {
       model,
-      messages: messages.map((message) => ({
-        role: message.role,
-        content: message.content,
-      })),
+      messages,
       stream: true,
       options: inference,
+    };
+  }
+
+  async getModelCapabilities(
+    model: string,
+    signal?: AbortSignal,
+  ): Promise<ModelCapabilities> {
+    const requestSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(5000)])
+      : AbortSignal.timeout(5000);
+    const response = await fetch(`${this.baseUrl}/api/show`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      redirect: "error",
+      signal: requestSignal,
+      body: JSON.stringify({ name: model }),
+    });
+    if (!response.ok) {
+      throw new Error(`Ollama returned HTTP ${response.status} for /api/show.`);
+    }
+
+    let value: unknown;
+    try {
+      value = await response.json();
+    } catch {
+      throw new Error("Ollama returned an invalid /api/show response.");
+    }
+    if (!this.isRecord(value)) {
+      throw new Error("Ollama returned an invalid model details response.");
+    }
+    if (!Array.isArray(value.capabilities)) {
+      return { status: "unknown" };
+    }
+    const capabilities = new Set(
+      value.capabilities.filter((item): item is string => typeof item === "string"),
+    );
+    return {
+      status: "known",
+      completion: capabilities.has("completion"),
+      vision: capabilities.has("vision"),
+      toolCalling: capabilities.has("tools"),
+      thinking: capabilities.has("thinking"),
+      embeddings: capabilities.has("embedding"),
     };
   }
 

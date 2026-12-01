@@ -6,6 +6,8 @@ import {
   ActiveExecutionSnapshot,
   AgentMessage,
   AgentPayload,
+  AttachmentReference,
+  ChatRequestPayload,
   ChatPayload,
   ChatPreferences,
   ChatSessionSummary,
@@ -14,6 +16,7 @@ import {
   ExtensionResponse,
   InferenceMetrics,
   InspectorSnapshot,
+  ModelCapabilities,
   PendingToolApproval,
   SessionStorageInfo,
   SessionStorageOperationState,
@@ -45,6 +48,15 @@ interface ChatViewState extends ChatPreferences {
   agentConversation: AgentMessage[];
 }
 
+interface MentionOption {
+  label: string;
+  description: string;
+  action:
+    | { type: "workspace"; candidate: { path: string; kind: "file" | "folder" } }
+    | { type: "editor" }
+    | { type: "selection" };
+}
+
 const vscode = acquireVsCodeApi();
 let state: ChatViewState = {
   mode: "chat",
@@ -58,6 +70,15 @@ let state: ChatViewState = {
 let status: ChatStatus = "connecting";
 let models: ModelInfo[] = [];
 let activeRequestId: string | null = null;
+let pendingAttachments: AttachmentReference[] = [];
+let modelCapabilities: ModelCapabilities = { status: "unknown" };
+let attachmentPreviews = new Map<string, string>();
+let mentionOptions: MentionOption[] = [];
+let mentionQuery = "";
+let mentionStart = -1;
+let mentionSearchTimer: ReturnType<typeof setTimeout> | undefined;
+let mentionSelectedIndex = 0;
+let currentMentionOptions: MentionOption[] = [];
 let activeMode: ChatMode = state.mode;
 let activeAssistantItem: HTMLLIElement | null = null;
 let latestUserItem: HTMLLIElement | null = null;
@@ -173,6 +194,16 @@ const approvalPath = requiredElement<HTMLElement>("approval-path");
 const approvalDiff = requiredElement<HTMLPreElement>("approval-diff");
 const approveButton = requiredElement<HTMLButtonElement>("approve-button");
 const rejectButton = requiredElement<HTMLButtonElement>("reject-button");
+const attachmentMenu = requiredElement<HTMLDetailsElement>("attachment-menu");
+const pendingAttachmentsElement =
+  requiredElement<HTMLDivElement>("pending-attachments");
+const attachmentFeedback =
+  requiredElement<HTMLDivElement>("attachment-feedback");
+const contextEstimate =
+  requiredElement<HTMLSpanElement>("context-estimate");
+const mentionMenu = requiredElement<HTMLDivElement>("mention-menu");
+const modelCapabilitiesElement =
+  requiredElement<HTMLDivElement>("model-capabilities");
 
 contextLength.value = String(state.numCtx);
 temperatureInput.value = state.temperature === undefined ? "" : String(state.temperature);
@@ -198,6 +229,14 @@ function isAgentMessage(value: unknown): value is AgentMessage {
   ) {
     return false;
   }
+  if (
+    value.attachments !== undefined &&
+    (!Array.isArray(value.attachments) ||
+      value.attachments.length > 12 ||
+      !value.attachments.every(isAttachmentReference))
+  ) {
+    return false;
+  }
   if (value.tool_calls === undefined) {return true;}
   return (
     Array.isArray(value.tool_calls) &&
@@ -207,6 +246,34 @@ function isAgentMessage(value: unknown): value is AgentMessage {
         isRecord(call.function) &&
         typeof call.function.name === "string" &&
         isRecord(call.function.arguments),
+    )
+  );
+}
+
+function isAttachmentReference(value: unknown): value is AttachmentReference {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    /^[a-f0-9]{32}$/.test(value.id) &&
+    ["file", "folder", "editor", "selection", "image", "text"].includes(
+      String(value.kind),
+    ) &&
+    typeof value.name === "string" &&
+    typeof value.mediaType === "string" &&
+    typeof value.sizeBytes === "number" &&
+    typeof value.contentHash === "string" &&
+    typeof value.storageRef === "string" &&
+    typeof value.createdAt === "number" &&
+    typeof value.estimatedContextCostTokens === "number"
+  );
+}
+
+function isModelCapabilities(value: unknown): value is ModelCapabilities {
+  return (
+    isRecord(value) &&
+    (value.status === "known" || value.status === "unknown") &&
+    ["completion", "vision", "toolCalling", "thinking", "embeddings"].every(
+      (key) => value[key] === undefined || typeof value[key] === "boolean",
     )
   );
 }
@@ -276,6 +343,25 @@ function updateControls(): void {
   const requestBusy = generating || status === "generating";
   const readOnly = sessionReadOnly || !sessionStorageAvailable;
   const hasModel = models.some((model) => model.name === modelSelect.value);
+  const contextOverBudget = updateContextEstimate();
+  const imageCapabilityMissing =
+    pendingAttachments.some((item) => item.kind === "image") &&
+    modelCapabilities.vision !== true;
+  const agentToolsUnsupported =
+    modeSelect.value === "agent" &&
+    modelCapabilities.status === "known" &&
+    modelCapabilities.toolCalling === false;
+  contextEstimate.classList.toggle(
+    "context-estimate--warning",
+    contextOverBudget || imageCapabilityMissing || agentToolsUnsupported,
+  );
+  if (imageCapabilityMissing) {
+    contextEstimate.textContent += " · Vision support unconfirmed";
+    contextEstimate.title = "Image requests require a model confirmed to support vision by Ollama /api/show.";
+  } else if (agentToolsUnsupported) {
+    contextEstimate.textContent += " · Tool calling unsupported";
+    contextEstimate.title = "Agent mode requires a model that supports tool calling.";
+  }
   messageInput.disabled = readOnly;
   modelSelect.disabled = requestBusy || readOnly;
   modeSelect.disabled = requestBusy || readOnly;
@@ -313,7 +399,10 @@ function updateControls(): void {
     : readOnly ||
       status !== "ready" ||
       !hasModel ||
-      messageInput.value.trim().length === 0;
+      (messageInput.value.trim().length === 0 && pendingAttachments.length === 0) ||
+      contextOverBudget ||
+      imageCapabilityMissing ||
+      agentToolsUnsupported;
   const sendLabel = generating
     ? activeMode === "agent"
       ? "Stop agent"
@@ -332,6 +421,11 @@ function updateControls(): void {
   sendButton.setAttribute("aria-label", sendLabel);
   newConversationButton.disabled = requestBusy;
   sessionNewButton.disabled = requestBusy;
+  for (const button of chatForm.querySelectorAll<HTMLButtonElement>(
+    "[data-attachment-action]",
+  )) {
+    button.disabled = requestBusy || readOnly;
+  }
   renderSessions();
 }
 
@@ -582,6 +676,7 @@ function appendMessage(
   thinking = "",
   toolName?: string,
   toolPath?: string,
+  attachments: AttachmentReference[] = [],
 ): HTMLLIElement {
   const item = document.createElement("li");
   item.className = `message message--${role}`;
@@ -634,6 +729,9 @@ function appendMessage(
     content.textContent = text;
   }
   item.append(content);
+  if (attachments.length > 0) {
+    item.append(createAttachmentChips(attachments, false));
+  }
   if (role === "assistant") {
     const actions = document.createElement("div");
     actions.className = "message__actions";
@@ -703,6 +801,230 @@ function scrollToLatest(): void {
   const nearBottom =
     messageList.scrollHeight - messageList.scrollTop - messageList.clientHeight < 100;
   if (nearBottom || activeRequestId) {messageList.scrollTop = messageList.scrollHeight;}
+}
+
+function createAttachmentChips(
+  references: AttachmentReference[],
+  removable: boolean,
+): HTMLDivElement {
+  const container = document.createElement("div");
+  container.className = "attachment-chips";
+  for (const reference of references) {
+    const chip = document.createElement("div");
+    chip.className = "attachment-chip";
+    chip.title = `${reference.name} · ${reference.kind} · ${formatBytes(reference.sizeBytes)}`;
+    if (reference.kind === "image") {
+      const previewButton = document.createElement("button");
+      previewButton.type = "button";
+      previewButton.className = "attachment-chip__name attachment-chip__name--image";
+      previewButton.textContent = `IMG ${reference.name}`;
+      previewButton.title = `Preview ${reference.name}`;
+      previewButton.setAttribute("aria-label", `Preview image ${reference.name}`);
+      previewButton.dataset.attachmentId = reference.id;
+      previewButton.addEventListener("click", () => {
+        const preview = attachmentPreviews.get(reference.id);
+        if (preview) {
+          const image = chip.querySelector<HTMLImageElement>("img");
+          if (image) {image.hidden = !image.hidden;}
+          return;
+        }
+        vscode.postMessage({
+          type: "loadAttachmentPreview",
+          attachmentId: reference.id,
+        } satisfies WebviewRequest);
+      });
+      chip.append(previewButton);
+      const preview = document.createElement("img");
+      preview.className = "attachment-chip__preview";
+      preview.alt = `Preview of ${reference.name}`;
+      preview.dataset.attachmentId = reference.id;
+      preview.hidden = true;
+      const dataUri = attachmentPreviews.get(reference.id);
+      if (dataUri) {
+        preview.src = dataUri;
+        preview.hidden = false;
+      }
+      chip.append(preview);
+    } else {
+      const label = document.createElement("span");
+      label.className = "attachment-chip__name";
+      const kindLabel = reference.kind === "folder" ? "DIR" : "FILE";
+      label.textContent = `${kindLabel} ${reference.name}`;
+      chip.append(label);
+    }
+    if (removable) {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "attachment-chip__remove";
+      remove.textContent = "×";
+      remove.title = `Remove ${reference.name}`;
+      remove.setAttribute("aria-label", `Remove attachment ${reference.name}`);
+      remove.addEventListener("click", () => {
+        vscode.postMessage({
+          type: "removePendingAttachment",
+          attachmentId: reference.id,
+        } satisfies WebviewRequest);
+      });
+      chip.append(remove);
+    }
+    container.append(chip);
+  }
+  return container;
+}
+
+function renderPendingAttachments(): void {
+  pendingAttachmentsElement.replaceChildren();
+  pendingAttachmentsElement.hidden = pendingAttachments.length === 0;
+  if (pendingAttachments.length > 0) {
+    pendingAttachmentsElement.append(
+      createAttachmentChips(pendingAttachments, true),
+    );
+  }
+  updateControls();
+}
+
+function showAttachmentError(message: string): void {
+  attachmentFeedback.textContent = message;
+  attachmentFeedback.hidden = false;
+}
+
+function clearAttachmentError(): void {
+  attachmentFeedback.textContent = "";
+  attachmentFeedback.hidden = true;
+}
+
+function renderMentionSuggestions(): void {
+  const normalized = mentionQuery.toLowerCase();
+  const options: MentionOption[] = [];
+  if (!normalized || "editor".includes(normalized)) {
+    options.push({
+      label: "@editor",
+      description: "Attach active editor contents",
+      action: { type: "editor" },
+    });
+  }
+  if (!normalized || "selection".includes(normalized)) {
+    options.push({
+      label: "@selection",
+      description: "Attach selected editor text",
+      action: { type: "selection" },
+    });
+  }
+  options.push(...mentionOptions.filter((option) =>
+    option.label.toLowerCase().includes(normalized) ||
+    option.description.toLowerCase().includes(normalized),
+  ));
+  currentMentionOptions = options.slice(0, 10);
+  mentionSelectedIndex = Math.min(mentionSelectedIndex, currentMentionOptions.length - 1);
+  mentionMenu.replaceChildren();
+  for (const [index, option] of currentMentionOptions.entries()) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "mention-menu__option";
+    button.classList.toggle("mention-menu__option--active", index === mentionSelectedIndex);
+    button.setAttribute("role", "option");
+    button.setAttribute("aria-selected", String(index === mentionSelectedIndex));
+    const label = document.createElement("span");
+    label.className = "mention-menu__label";
+    label.textContent = option.label;
+    const description = document.createElement("span");
+    description.className = "mention-menu__description";
+    description.textContent = option.description;
+    button.append(label, description);
+    button.addEventListener("mousedown", (event) => event.preventDefault());
+    button.addEventListener("click", () => selectMention(index));
+    mentionMenu.append(button);
+  }
+  mentionMenu.hidden = currentMentionOptions.length === 0;
+}
+
+function updateMentionSearch(): void {
+  const cursor = messageInput.selectionStart;
+  const prefix = messageInput.value.slice(0, cursor);
+  const match = /(?:^|\s)@([^\s]*)$/.exec(prefix);
+  if (!match) {
+    mentionStart = -1;
+    mentionMenu.hidden = true;
+    return;
+  }
+  mentionStart = cursor - match[1].length - 1;
+  if (mentionQuery !== match[1]) {mentionOptions = [];}
+  mentionQuery = match[1];
+  mentionSelectedIndex = 0;
+  renderMentionSuggestions();
+  if (mentionSearchTimer) {clearTimeout(mentionSearchTimer);}
+  if (mentionQuery.length < 2) {return;}
+  const query = mentionQuery;
+  mentionSearchTimer = setTimeout(() => {
+    mentionSearchTimer = undefined;
+    vscode.postMessage({
+      type: "searchWorkspaceAttachments",
+      query,
+    } satisfies WebviewRequest);
+  }, 180);
+}
+
+function selectMention(index: number): void {
+  const option = currentMentionOptions[index];
+  if (!option || mentionStart < 0) {return;}
+  const cursor = messageInput.selectionStart;
+  messageInput.value =
+    messageInput.value.slice(0, mentionStart) + messageInput.value.slice(cursor);
+  messageInput.setSelectionRange(mentionStart, mentionStart);
+  mentionMenu.hidden = true;
+  if (option.action.type === "workspace") {
+    vscode.postMessage({
+      type: "attachWorkspacePath",
+      candidate: option.action.candidate,
+    } satisfies WebviewRequest);
+  } else {
+    vscode.postMessage({
+      type: option.action.type === "editor"
+        ? "attachActiveEditor"
+        : "attachSelection",
+    } satisfies WebviewRequest);
+  }
+  resizeMessageInput();
+  updateControls();
+  messageInput.focus();
+}
+
+function updateContextEstimate(): boolean {
+  const prompt = messageInput.value.trim();
+  const promptBytes = new TextEncoder().encode(
+    `${state.systemPrompt}\n${prompt}`,
+  ).byteLength;
+  const attachmentsCost = pendingAttachments.reduce(
+    (total, item) => total + item.estimatedContextCostTokens,
+    0,
+  );
+  const estimatedTokens = Math.ceil(promptBytes / 3) + attachmentsCost;
+  const outputReserve = Math.max(
+    512,
+    Math.min(state.numPredict ?? 512, Math.floor(state.numCtx / 2)),
+  );
+  const availableTokens = Math.max(0, state.numCtx - outputReserve);
+  const overBudget = estimatedTokens > availableTokens;
+  contextEstimate.textContent =
+    `New turn ~${estimatedTokens.toLocaleString()} / ${availableTokens.toLocaleString()} tokens`;
+  contextEstimate.title =
+    "Approximate estimate for this message and attached context; image use varies by model and dimensions. Older history may be trimmed.";
+  contextEstimate.classList.toggle("context-estimate--warning", overBudget);
+  return overBudget;
+}
+
+function modelCapabilitySummary(): string {
+  if (modelCapabilities.status === "unknown") {return "Capabilities: unknown";}
+  const label = (name: string, value: boolean | undefined): string =>
+    `${name} ${value === true ? "yes" : value === false ? "no" : "?"}`;
+  return [
+    "Capabilities:",
+    label("completion", modelCapabilities.completion),
+    label("vision", modelCapabilities.vision),
+    label("tools", modelCapabilities.toolCalling),
+    label("thinking", modelCapabilities.thinking),
+    label("embeddings", modelCapabilities.embeddings),
+  ].join(" · ");
 }
 
 function scheduleStreamRender(): void {
@@ -790,6 +1112,37 @@ function isExtensionResponse(value: unknown): value is ExtensionResponse {
       );
     case "models":
       return Array.isArray(value.models);
+    case "attachmentsUpdated":
+      return (
+        typeof value.sessionId === "string" &&
+        Array.isArray(value.attachments) &&
+        value.attachments.length <= 12 &&
+        value.attachments.every(isAttachmentReference)
+      );
+    case "attachmentError":
+      return typeof value.message === "string";
+    case "attachmentPreview":
+      return (
+        typeof value.attachmentId === "string" &&
+        /^[a-f0-9]{32}$/.test(value.attachmentId) &&
+        typeof value.dataUri === "string" &&
+        value.dataUri.length <= 6 * 1024 * 1024 &&
+        /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(value.dataUri)
+      );
+    case "workspaceAttachmentSuggestions":
+      return (
+        typeof value.query === "string" &&
+        Array.isArray(value.candidates) &&
+        value.candidates.length <= 60 &&
+        value.candidates.every(
+          (candidate) =>
+            isRecord(candidate) &&
+            typeof candidate.path === "string" &&
+            (candidate.kind === "file" || candidate.kind === "folder"),
+        )
+      );
+    case "modelCapabilities":
+      return typeof value.model === "string" && isModelCapabilities(value.capabilities);
     case "chatChunk":
       return (
         typeof value.requestId === "string" &&
@@ -903,6 +1256,11 @@ function isWebviewStateSnapshot(value: unknown): value is WebviewStateSnapshot {
     isSessionStorageInfo(value.sessionStorage) &&
     typeof value.sessionReadOnly === "boolean" &&
     isSessionExecutionStatus(value.executionStatus) &&
+    Array.isArray(value.pendingAttachments) &&
+    value.pendingAttachments.length <= 12 &&
+    value.pendingAttachments.every(isAttachmentReference) &&
+    (value.modelCapabilities === undefined ||
+      isModelCapabilities(value.modelCapabilities)) &&
     (value.lastInspector === undefined || isInspectorSnapshot(value.lastInspector)) &&
     Array.isArray(value.models) &&
     Array.isArray(value.chatConversation) &&
@@ -912,7 +1270,10 @@ function isWebviewStateSnapshot(value: unknown): value is WebviewStateSnapshot {
         (message.role === "system" ||
           message.role === "user" ||
           message.role === "assistant") &&
-        typeof message.content === "string",
+        typeof message.content === "string" &&
+        (message.attachments === undefined ||
+          Array.isArray(message.attachments) &&
+          message.attachments.every(isAttachmentReference)),
     ) &&
     Array.isArray(value.agentConversation) &&
     value.agentConversation.every(isAgentMessage) &&
@@ -1074,10 +1435,15 @@ function renderApproval(approval: PendingToolApproval | undefined): void {
 
 function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
   cancelStreamRender();
+  if (currentSessionId !== snapshot.currentSessionId) {attachmentPreviews.clear();}
   sessions = snapshot.sessions;
   allSessions = snapshot.sessions;
   currentSessionId = snapshot.currentSessionId;
   sessionReadOnly = snapshot.sessionReadOnly;
+  pendingAttachments = snapshot.pendingAttachments;
+  modelCapabilities = snapshot.modelCapabilities ?? { status: "unknown" };
+  modelCapabilitiesElement.textContent = modelCapabilitySummary();
+  modelCapabilitiesElement.title = modelCapabilitiesElement.textContent;
   renderSessionStorage(snapshot.sessionStorage);
   state = {
     ...snapshot.preferences,
@@ -1124,8 +1490,11 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
       message.content,
       message.thinking,
       message.role === "tool" ? message.name : undefined,
+      undefined,
+      message.attachments,
     );
   }
+  renderPendingAttachments();
 
   const execution: ActiveExecutionSnapshot | undefined = snapshot.activeExecution;
   activeRequestId = execution?.active ? execution.requestId : null;
@@ -1207,6 +1576,40 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
     renderSessions();
   } else if (data.type === "sessionError") {
     showSessionError(data.message);
+  } else if (data.type === "attachmentsUpdated") {
+    if (data.sessionId === currentSessionId) {
+      pendingAttachments = data.attachments;
+      clearAttachmentError();
+      renderPendingAttachments();
+    }
+  } else if (data.type === "attachmentError") {
+    showAttachmentError(data.message);
+  } else if (data.type === "attachmentPreview") {
+    attachmentPreviews.set(data.attachmentId, data.dataUri);
+    for (const image of document.querySelectorAll<HTMLImageElement>(
+      ".attachment-chip__preview",
+    )) {
+      if (image.dataset.attachmentId === data.attachmentId) {
+        image.src = data.dataUri;
+        image.hidden = false;
+      }
+    }
+  } else if (data.type === "workspaceAttachmentSuggestions") {
+    if (data.query === mentionQuery && !mentionMenu.hidden) {
+      mentionOptions = data.candidates.map((candidate) => ({
+        label: candidate.path,
+        description: candidate.kind === "folder" ? "Attach folder tree" : "Attach file",
+        action: { type: "workspace", candidate },
+      }));
+      renderMentionSuggestions();
+    }
+  } else if (data.type === "modelCapabilities") {
+    if (data.model === modelSelect.value) {
+      modelCapabilities = data.capabilities;
+      modelCapabilitiesElement.textContent = modelCapabilitySummary();
+      modelCapabilitiesElement.title = modelCapabilitiesElement.textContent;
+      updateControls();
+    }
   } else if (data.type === "inspectorUpdate") {
     if (data.requestId === activeInspectorRequestId) {
       renderInspector(data.inspector, true);
@@ -1234,6 +1637,10 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
         state.selectedModel = models[0].name;
         saveState();
       }
+      vscode.postMessage({
+        type: "getModelCapabilities",
+        model: modelSelect.value,
+      } satisfies WebviewRequest);
     }
     updateControls();
   } else if (data.type === "chatChunk") {
@@ -1365,9 +1772,30 @@ function submitApproval(approved: boolean): void {
 
 messageInput.addEventListener("input", () => {
   resizeMessageInput();
+  updateMentionSearch();
   updateControls();
 });
 messageInput.addEventListener("keydown", (event) => {
+  if (!mentionMenu.hidden) {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const direction = event.key === "ArrowDown" ? 1 : -1;
+      mentionSelectedIndex =
+        (mentionSelectedIndex + direction + currentMentionOptions.length) %
+        currentMentionOptions.length;
+      renderMentionSuggestions();
+      return;
+    }
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      selectMention(mentionSelectedIndex);
+      return;
+    }
+    if (event.key === "Escape") {
+      mentionMenu.hidden = true;
+      return;
+    }
+  }
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
     if (!sendButton.disabled) {chatForm.requestSubmit();}
@@ -1380,6 +1808,14 @@ modelSelect.addEventListener("change", () => {
       ? modelSelect.value
       : undefined;
   saveState();
+  if (modelSelect.value) {
+    modelCapabilities = { status: "unknown" };
+    modelCapabilitiesElement.textContent = modelCapabilitySummary();
+    vscode.postMessage({
+      type: "getModelCapabilities",
+      model: modelSelect.value,
+    } satisfies WebviewRequest);
+  }
   updateControls();
 });
 
@@ -1494,6 +1930,84 @@ sessionNewButton.addEventListener("click", requestNewSession);
 approveButton.addEventListener("click", () => submitApproval(true));
 rejectButton.addEventListener("click", () => submitApproval(false));
 
+attachmentMenu.addEventListener("click", (event) => {
+  const target = event.target;
+  if (!(target instanceof Element)) {return;}
+  const button = target.closest<HTMLButtonElement>("[data-attachment-action]");
+  const action = button?.dataset.attachmentAction;
+  if (
+    action !== "attachFiles" &&
+    action !== "attachImages" &&
+    action !== "attachFolder" &&
+    action !== "attachActiveEditor" &&
+    action !== "attachSelection" &&
+    action !== "attachClipboardText"
+  ) {
+    return;
+  }
+  attachmentMenu.open = false;
+  clearAttachmentError();
+  vscode.postMessage({ type: action } satisfies WebviewRequest);
+});
+
+async function postDroppedFiles(files: FileList | File[]): Promise<void> {
+  const chosen = Array.from(files);
+  if (chosen.length === 0) {return;}
+  if (chosen.length > 4) {
+    showAttachmentError("Drop no more than four files at a time.");
+    return;
+  }
+  try {
+    const data = await Promise.all(
+      chosen.map(async (file) => {
+        if (file.size === 0 || file.size > 4 * 1024 * 1024) {
+          throw new Error(`"${file.name}" is empty or exceeds the 4 MiB attachment limit.`);
+        }
+        const reader = new FileReader();
+        const base64 = await new Promise<string>((resolve, reject) => {
+          reader.onerror = () => reject(new Error(`Unable to read "${file.name}".`));
+          reader.onload = () => {
+            if (typeof reader.result !== "string") {
+              reject(new Error(`Unable to read "${file.name}".`));
+              return;
+            }
+            const comma = reader.result.indexOf(",");
+            resolve(comma < 0 ? "" : reader.result.slice(comma + 1));
+          };
+          reader.readAsDataURL(file);
+        });
+        return {
+          name: file.name,
+          mediaType: file.type || "application/octet-stream",
+          dataBase64: base64,
+        };
+      }),
+    );
+    clearAttachmentError();
+    vscode.postMessage({ type: "attachDroppedFiles", files: data } satisfies WebviewRequest);
+  } catch (error) {
+    showAttachmentError(error instanceof Error ? error.message : "Unable to read dropped files.");
+  }
+}
+
+messageInput.addEventListener("paste", (event) => {
+  const files = Array.from(event.clipboardData?.files ?? [])
+    .filter((file) => file.type.startsWith("image/"));
+  if (files.length === 0) {return;}
+  event.preventDefault();
+  void postDroppedFiles(files);
+});
+
+chatForm.addEventListener("dragover", (event) => {
+  if (event.dataTransfer?.files.length) {event.preventDefault();}
+});
+chatForm.addEventListener("drop", (event) => {
+  const files = event.dataTransfer?.files;
+  if (!files?.length) {return;}
+  event.preventDefault();
+  void postDroppedFiles(files);
+});
+
 contextLength.addEventListener("change", () => {
   const value = readNumber(contextLength, 256, 131072, true);
   if (value !== undefined) {
@@ -1581,7 +2095,9 @@ chatForm.addEventListener("submit", (event) => {
     return;
   }
   const text = messageInput.value.trim();
-  if (!text) {return;}
+  if (!text && pendingAttachments.length === 0) {return;}
+  const attachmentIds = pendingAttachments.map((item) => item.id);
+  const submittedAttachments = [...pendingAttachments];
 
   activeMode = modeSelect.value === "agent" ? "agent" : "chat";
   const requestId = createRequestId();
@@ -1597,14 +2113,20 @@ chatForm.addEventListener("submit", (event) => {
   saveState();
 
   if (activeMode === "chat") {
-    state.chatConversation.push({ role: "user", content: text });
-    appendMessage("user", text);
+    state.chatConversation.push({
+      role: "user",
+      content: text,
+      ...(submittedAttachments.length > 0
+        ? { attachments: submittedAttachments }
+        : {}),
+    });
+    appendMessage("user", text, "", undefined, undefined, submittedAttachments);
     const messages: ConversationMessage[] = [];
     if (state.systemPrompt.trim()) {
       messages.push({ role: "system", content: state.systemPrompt.trim() });
     }
     messages.push({ role: "user", content: text });
-    const payload: ChatPayload = {
+    const payload: ChatRequestPayload = {
       model: modelSelect.value,
       messages,
       stream: true,
@@ -1626,10 +2148,17 @@ chatForm.addEventListener("submit", (event) => {
       type: "chat",
       requestId,
       payload,
+      attachmentIds,
     } satisfies WebviewRequest);
   } else {
-    state.agentConversation.push({ role: "user", content: text });
-    appendMessage("user", text);
+    state.agentConversation.push({
+      role: "user",
+      content: text,
+      ...(submittedAttachments.length > 0
+        ? { attachments: submittedAttachments }
+        : {}),
+    });
+    appendMessage("user", text, "", undefined, undefined, submittedAttachments);
     const messages: AgentMessage[] = [];
     if (state.systemPrompt.trim()) {
       messages.push({ role: "system", content: state.systemPrompt.trim() });
@@ -1658,6 +2187,7 @@ chatForm.addEventListener("submit", (event) => {
       type: "agent",
       requestId,
       payload,
+      attachmentIds,
     } satisfies WebviewRequest);
   }
 });

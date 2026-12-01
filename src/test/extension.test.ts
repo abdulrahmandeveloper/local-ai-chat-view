@@ -17,7 +17,17 @@ import { AgentService } from "../agent/AgentService";
 import { selectAgentContext, selectChatContext } from "../agent/contextBudget";
 import { ToolRegistry } from "../agent/ToolRegistry";
 import {
+  AttachmentService,
+  serializeAttachmentContext,
+} from "../attachments/AttachmentService";
+import {
+  AttachmentStore,
+  MAX_ATTACHMENT_BYTES,
+} from "../attachments/AttachmentStore";
+import { ModelCapabilityService } from "../attachments/ModelCapabilityService";
+import {
   AgentPayload,
+  AttachmentReference,
   ChatPayload,
   PersistedSession,
   ToolCall,
@@ -201,6 +211,325 @@ suite("Extension Test Suite", function () {
       stream: true,
       options: { num_ctx: 4096 },
     });
+  });
+
+  test("attachment storage verifies session ownership and content integrity", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-ai-attachments-"));
+    const store = new AttachmentStore(root);
+    const sessionId = "a".repeat(32);
+    const data = Buffer.from("explicit local context");
+    try {
+      const reference = await store.save(sessionId, {
+        kind: "file",
+        name: "notes.txt",
+        mediaType: "text/plain",
+        estimatedContextCostTokens: 40,
+      }, data);
+      assert.deepStrictEqual(await store.read(sessionId, reference), data);
+      await assert.rejects(
+        store.read("b".repeat(32), reference),
+        /invalid for this session/i,
+      );
+      await assert.rejects(
+        store.read(sessionId, { ...reference, contentHash: "0".repeat(64) }),
+        /metadata does not match/i,
+      );
+
+      const copyRoot = path.join(root, "copy");
+      const copy = new AttachmentStore(copyRoot);
+      assert.strictEqual(await store.copySessionTo(copy, sessionId, [reference]), true);
+      assert.deepStrictEqual(await copy.read(sessionId, reference), data);
+      await copy.removeSession(sessionId);
+      await assert.rejects(copy.read(sessionId, reference), /unavailable/i);
+      await writeFile(
+        path.join(root, "attachments", sessionId, `${reference.id}.bin`),
+        Buffer.alloc(MAX_ATTACHMENT_BYTES + 1),
+      );
+      await assert.rejects(
+        store.read(sessionId, reference),
+        /exceeds its size limit/i,
+      );
+
+      const outside = path.join(root, "outside");
+      const linkedRoot = path.join(root, "linked-root");
+      await mkdir(outside);
+      await mkdir(linkedRoot);
+      await symlink(outside, path.join(linkedRoot, "attachments"));
+      await assert.rejects(
+        new AttachmentStore(linkedRoot).save(sessionId, {
+          kind: "file",
+          name: "blocked.txt",
+          mediaType: "text/plain",
+          estimatedContextCostTokens: 1,
+        }, Buffer.from("blocked")),
+        /symbolic links/i,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("attachment snapshots validate text and image bytes", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-ai-attachment-service-"));
+    const sessionId = "c".repeat(32);
+    const store = new AttachmentStore(root);
+    const service = new AttachmentService(store);
+    try {
+      const text = await service.attachDroppedFile(sessionId, {
+        name: "sample.ts",
+        mediaType: "text/plain",
+        dataBase64: Buffer.from("const answer = 42;").toString("base64"),
+      });
+      assert.strictEqual(text.kind, "file");
+      assert.strictEqual(await service.readText(sessionId, text), "const answer = 42;");
+
+      const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jg5kAAAAASUVORK5CYII=";
+      const image = await service.attachDroppedFile(sessionId, {
+        name: "pixel.png",
+        mediaType: "image/png",
+        dataBase64: png,
+      });
+      assert.strictEqual(image.kind, "image");
+      assert.strictEqual(image.mediaType, "image/png");
+      assert.ok((await service.readImage(sessionId, image)).byteLength > 0);
+
+      await assert.rejects(
+        service.attachDroppedFile(sessionId, {
+          name: "opaque.bin",
+          mediaType: "application/octet-stream",
+          dataBase64: Buffer.from([0xff, 0x00]).toString("base64"),
+        }),
+        /binary or is not valid UTF-8/i,
+      );
+
+      const sourceRoot = path.join(root, "source");
+      const credentialDirectory = path.join(sourceRoot, ".config", "gh");
+      await mkdir(credentialDirectory, { recursive: true });
+      await writeFile(path.join(credentialDirectory, "hosts.yml"), "token: secret");
+      await writeFile(path.join(sourceRoot, ".config", "settings.json"), "{}");
+      const folder = await service.attachLocalFolder(
+        sessionId,
+        vscode.Uri.file(path.join(sourceRoot, ".config")),
+      );
+      const folderText = await service.readText(sessionId, folder);
+      assert.match(folderText, /settings\.json/);
+      assert.doesNotMatch(folderText, /gh|hosts\.yml/);
+      await assert.rejects(
+        service.attachLocalFile(
+          sessionId,
+          vscode.Uri.file(path.join(credentialDirectory, "hosts.yml")),
+        ),
+        /sensitive paths/i,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("editor attachments match the selected VS Code source and workspace metadata", async () => {
+    const workspace = vscode.workspace.workspaceFolders?.find(
+      (folder) => folder.uri.scheme === "file",
+    );
+    assert.ok(workspace, "The extension test host must open a local workspace.");
+    const sourceDirectory = await mkdtemp(
+      path.join(workspace.uri.fsPath, ".local-ai-editor-selection-"),
+    );
+    const storageRoot = await mkdtemp(path.join(os.tmpdir(), "local-ai-editor-store-"));
+    const sessionId = "9".repeat(32);
+    const service = new AttachmentService(new AttachmentStore(storageRoot));
+    const source = [
+      "const before = 1;",
+      "const selected = 2;",
+      "const after = 3;",
+      "",
+    ].join("\n");
+    const filePath = path.join(sourceDirectory, "App.tsx");
+    try {
+      await writeFile(filePath, source);
+      const document = await vscode.workspace.openTextDocument(vscode.Uri.file(filePath));
+      const selection = new vscode.Selection(
+        new vscode.Position(1, 0),
+        new vscode.Position(2, 0),
+      );
+      const selectedReference = await service.attachEditor(sessionId, document, selection);
+      assert.strictEqual(selectedReference.kind, "selection");
+      assert.strictEqual(
+        selectedReference.workspaceRelativePath,
+        path.relative(workspace.uri.fsPath, filePath).split(path.sep).join("/"),
+      );
+      assert.strictEqual(selectedReference.startLine, 2);
+      assert.strictEqual(selectedReference.endLine, 2);
+      assert.strictEqual(
+        await service.readText(sessionId, selectedReference),
+        document.getText(selection),
+      );
+      assert.strictEqual(await service.readText(sessionId, selectedReference), "const selected = 2;\n");
+
+      const documentReference = await service.attachEditor(sessionId, document);
+      assert.strictEqual(documentReference.kind, "editor");
+      assert.strictEqual(documentReference.workspaceRelativePath, selectedReference.workspaceRelativePath);
+      assert.strictEqual(documentReference.startLine, undefined);
+      assert.strictEqual(documentReference.endLine, undefined);
+      assert.strictEqual(await service.readText(sessionId, documentReference), source);
+    } finally {
+      await rm(sourceDirectory, { recursive: true, force: true });
+      await rm(storageRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("attachment serialization separates the request and identifies each context type", () => {
+    let nextId = 1;
+    const reference = (
+      kind: AttachmentReference["kind"],
+      name: string,
+      extra: Partial<AttachmentReference> = {},
+    ): AttachmentReference => {
+      const id = (nextId++).toString(16).padStart(32, "0");
+      return {
+        id,
+        kind,
+        name,
+        mediaType: kind === "image" ? "image/png" : "text/plain",
+        sizeBytes: 1,
+        contentHash: "0".repeat(64),
+        storageRef: `attachments/${"a".repeat(32)}/${id}.bin`,
+        createdAt: 1,
+        estimatedContextCostTokens: 0,
+        ...extra,
+      };
+    };
+    const selectedCode = reference("selection", "App.tsx", {
+      workspaceRelativePath: "src/App.tsx",
+      startLine: 12,
+      endLine: 14,
+    });
+    const serialized = serializeAttachmentContext("Explain the selected code.", [
+      { reference: selectedCode, text: "const selected = true;" },
+      {
+        reference: reference("editor", "App.tsx", {
+          workspaceRelativePath: "src/App.tsx",
+        }),
+        text: "complete source",
+      },
+      { reference: reference("file", "notes.txt"), text: "file source" },
+      { reference: reference("folder", "src"), text: "App.tsx\nindex.ts" },
+      { reference: reference("text", "Clipboard text"), text: "pasted source" },
+      { reference: reference("image", "diagram.png") },
+    ]);
+
+    assert.match(
+      serialized,
+      /^\[user request\]\nExplain the selected code\.\n\[\/user request\]\n\[attached reference context\]/,
+    );
+    assert.match(
+      serialized,
+      /\[attachment type=editor-selection name="App\.tsx" path="src\/App\.tsx" lines=12-14\]/,
+    );
+    assert.match(serialized, /\[attachment type=complete-editor-document/);
+    assert.match(serialized, /\[attachment type=file/);
+    assert.match(serialized, /\[attachment type=folder-structure/);
+    assert.match(serialized, /\[attachment type=pasted-text/);
+    assert.match(serialized, /\[attachment type=image name="diagram\.png"\]/);
+    assert.match(serialized, /\[image data supplied separately\]/);
+    assert.strictEqual(serialized.split("const selected = true;").length - 1, 1);
+    assert.ok(serialized.endsWith("[/attached reference context]"));
+  });
+
+  test("Ollama model capabilities are cached and invalidated by model identity", async () => {
+    const originalFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async (input, init) => {
+      calls += 1;
+      assert.ok(String(input).endsWith("/api/show"));
+      assert.deepStrictEqual(JSON.parse(String(init?.body)), { name: "vision-model" });
+      return new Response(JSON.stringify({
+        capabilities: ["completion", "vision", "tools", "thinking", "embedding"],
+      }), { status: 200 });
+    };
+    try {
+      const model = {
+        name: "vision-model",
+        model: "vision-model",
+        size: 100,
+        modified_at: "first",
+      };
+      const service = new ModelCapabilityService(new OllamaService());
+      service.updateModels([model]);
+      assert.deepStrictEqual(await service.get(model), {
+        status: "known",
+        completion: true,
+        vision: true,
+        toolCalling: true,
+        thinking: true,
+        embeddings: true,
+      });
+      await service.get(model);
+      assert.strictEqual(calls, 1);
+      const updated = { ...model, modified_at: "second" };
+      service.updateModels([updated]);
+      await service.get(updated);
+      assert.strictEqual(calls, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test("session migration verifies and moves attachment bytes with the transcript", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "local-ai-attachment-migration-"));
+    const source = new SessionStore(path.join(root, "source"));
+    const destination = new SessionStore(path.join(root, "destination"));
+    const sessionId = "d".repeat(32);
+    try {
+      await source.initialize();
+      await destination.initialize();
+      const data = Buffer.from("snapshot source data");
+      const reference = await source.attachmentStore.save(sessionId, {
+        kind: "file",
+        name: "source.txt",
+        mediaType: "text/plain",
+        estimatedContextCostTokens: 40,
+      }, data);
+      const session = {
+        ...storedSession(sessionId, "Attachment session"),
+        chatConversation: [{
+          role: "user" as const,
+          content: "Use this snapshot",
+          attachments: [reference],
+        }],
+      };
+      const lease = await source.acquireSessionLock(sessionId);
+      assert.ok(lease);
+      await source.saveSession(session, lease);
+      await source.releaseSessionLock(lease);
+
+      await assert.rejects(
+        source.migrateSessionsTo(destination, async () => {
+          throw new Error("Setting update failed.");
+        }, false),
+        /Setting update failed/i,
+      );
+      assert.deepStrictEqual(await source.attachmentStore.read(sessionId, reference), data);
+      assert.deepStrictEqual(await destination.listSessionFileIds(), []);
+
+      const migration = await source.migrateSessionsTo(
+        destination,
+        async () => undefined,
+        true,
+      );
+      assert.strictEqual(migration.copied, 1);
+      const restored = await destination.loadSession(sessionId);
+      assert.ok(restored?.chatConversation[0].attachments?.[0]);
+      assert.deepStrictEqual(
+        await destination.attachmentStore.read(
+          sessionId,
+          restored.chatConversation[0].attachments[0],
+        ),
+        data,
+      );
+      await assert.rejects(source.attachmentStore.read(sessionId, reference), /unavailable/i);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   test("model discovery validates a malformed response", async () => {
@@ -925,6 +1254,31 @@ suite("Extension Test Suite", function () {
       "latest question",
     ]);
 
+    assert.throws(
+      () => selectChatContext(
+        [{
+          role: "user",
+          content: "Review this source.",
+          attachments: [{
+            id: "1".repeat(32),
+            kind: "selection",
+            name: "App.tsx",
+            mediaType: "text/plain",
+            sizeBytes: 1,
+            contentHash: "0".repeat(64),
+            storageRef: `attachments/${"2".repeat(32)}/${"1".repeat(32)}.bin`,
+            createdAt: 1,
+            estimatedContextCostTokens: 0,
+            workspaceRelativePath: `src/${"a".repeat(1900)}`,
+            startLine: 1,
+            endLine: 1,
+          }],
+        }],
+        { num_ctx: 1024 },
+      ),
+      /latest message exceed the available model context/i,
+    );
+
     const toolHistory: AgentPayload["messages"] = [
       { role: "user", content: "Old workspace request" },
       {
@@ -1086,6 +1440,11 @@ suite("Extension Test Suite", function () {
       }
       if (url.endsWith("/api/ps")) {
         return new Response(JSON.stringify({ models: [] }), { status: 200 });
+      }
+      if (url.endsWith("/api/show")) {
+        return new Response(JSON.stringify({
+          capabilities: ["completion", "tools"],
+        }), { status: 200 });
       }
       chatCalls += 1;
       if (chatCalls === 3) {
@@ -1807,6 +2166,70 @@ suite("Extension Test Suite", function () {
         (message) => message.role === "tool" && message.content === "workspace data",
       ));
       assert.strictEqual(result.messages.at(-1)?.content, "I read the file.");
+    } finally {
+      globalThis.fetch = originalFetch;
+      await rm(workspace.root, { recursive: true, force: true });
+    }
+  });
+
+  test("Agent requests keep image context alongside native tools", async () => {
+    const workspace = await createTemporaryWorkspace();
+    const originalFetch = globalThis.fetch;
+    let payload: Record<string, unknown> | undefined;
+    try {
+      globalThis.fetch = async (_input, init) => {
+        payload = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return ollamaStream({
+          message: { role: "assistant", content: "Image reviewed." },
+          done: true,
+        });
+      };
+      const request = agentPayload();
+      const reference: AttachmentReference = {
+        id: "e".repeat(32),
+        kind: "image",
+        name: "diagram.png",
+        mediaType: "image/png",
+        sizeBytes: 16,
+        contentHash: "0".repeat(64),
+        storageRef: `attachments/${"f".repeat(32)}/${"e".repeat(32)}.bin`,
+        createdAt: Date.now(),
+        estimatedContextCostTokens: 512,
+      };
+      request.messages.at(-1)!.attachments = [reference];
+      const agent = new AgentService(
+        new OllamaService(),
+        new ToolRegistry(workspace.service),
+      );
+      await agent.run(
+        request,
+        new AbortController().signal,
+        {
+          onChunk: () => undefined,
+          onStatus: () => undefined,
+          onToolCall: () => undefined,
+          onToolExecution: () => undefined,
+          onObservation: () => undefined,
+          onApproval: async () => false,
+          onToolResult: () => undefined,
+          onRequest: () => undefined,
+          onHistory: () => undefined,
+        },
+        {
+          resolveMessage: async (message) => ({
+            ...message,
+            ...(message.role === "user" ? { images: ["local-image-base64"] } : {}),
+          }),
+        },
+      );
+      assert.ok(Array.isArray(payload?.tools));
+      const messages = payload?.messages as Array<Record<string, unknown>>;
+      assert.ok(messages.some(
+        (message) =>
+          message.role === "user" &&
+          Array.isArray(message.images) &&
+          message.images[0] === "local-image-base64",
+      ));
     } finally {
       globalThis.fetch = originalFetch;
       await rm(workspace.root, { recursive: true, force: true });

@@ -174,9 +174,12 @@
 				</div>
 			</section>
 			<div class="composer__input-shell">
+				<div id="attachment-feedback" class="attachment-feedback" role="status" aria-live="polite" hidden></div>
+				<div id="pending-attachments" class="attachment-chips attachment-chips--pending" aria-label="Pending attachments" hidden></div>
 				<div class="composer__input-row">
 					<label class="visually-hidden" for="message-input">Message</label>
-					<textarea id="message-input" rows="1" placeholder="Describe your task…" required></textarea>
+					<textarea id="message-input" rows="1" placeholder="Describe your task…"></textarea>
+					<div id="mention-menu" class="mention-menu" role="listbox" aria-label="Workspace context suggestions" hidden></div>
 					<button id="send-button" class="icon-button send-button" type="submit" disabled title="Send message" aria-label="Send message">
 						<span class="send-button__label visually-hidden">Send message</span>
 						<svg id="send-button-icon" class="send-button__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
@@ -184,6 +187,19 @@
 				</div>
 				<div class="composer__toolbar">
 					<div class="composer__selectors">
+						<details id="attachment-menu" class="attachment-menu">
+							<summary class="icon-button" title="Add context" aria-label="Add context">
+								<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 12.5 6.8-6.8a3.5 3.5 0 0 1 5 5L10 20.5a5 5 0 0 1-7-7L13.5 3"/></svg>
+							</summary>
+							<div class="attachment-menu__items">
+								<button type="button" data-attachment-action="attachFiles">Attach files…</button>
+								<button type="button" data-attachment-action="attachImages">Attach images…</button>
+								<button type="button" data-attachment-action="attachFolder">Attach folder tree…</button>
+								<button type="button" data-attachment-action="attachActiveEditor">Attach active editor</button>
+								<button type="button" data-attachment-action="attachSelection">Attach selected text</button>
+								<button type="button" data-attachment-action="attachClipboardText">Attach clipboard text</button>
+							</div>
+						</details>
 						<label class="visually-hidden" for="mode-select">Chat mode</label>
 						<div class="select-control select-control--mode">
 							<select id="mode-select" aria-label="Chat mode">
@@ -209,9 +225,11 @@
 										<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5"/><path d="M19 12a7 7 0 1 1-2-5"/></svg>
 										Refresh models
 									</button>
+									<div id="model-capabilities" class="model-menu__capabilities" role="status">Capabilities: unknown</div>
 								</div>
 							</details>
 						</div>
+						<span id="context-estimate" class="context-estimate" role="status"></span>
 					</div>
 				</div>
 			</div>

@@ -120,5 +120,38 @@ function availableContextTokens(options: InferenceOptions): number {
 }
 
 function estimatedTokens(value: unknown): number {
-  return Math.ceil(Buffer.byteLength(JSON.stringify(value), "utf8") / bytesPerEstimatedToken);
+  let attachmentTokens = 0;
+  let hasAttachments = false;
+  const serialized = JSON.stringify(value, (key, item: unknown) => {
+    if (key === "attachments" && Array.isArray(item)) {
+      hasAttachments ||= item.length > 0;
+      for (const attachment of item) {
+        if (
+          typeof attachment === "object" &&
+          attachment !== null &&
+          "estimatedContextCostTokens" in attachment &&
+          typeof attachment.estimatedContextCostTokens === "number" &&
+          Number.isFinite(attachment.estimatedContextCostTokens)
+        ) {
+          const metadata = JSON.stringify({
+            kind: attachment.kind,
+            name: attachment.name,
+            path: attachment.workspaceRelativePath,
+            startLine: attachment.startLine,
+            endLine: attachment.endLine,
+          });
+          attachmentTokens +=
+            Math.max(0, attachment.estimatedContextCostTokens) +
+            Math.ceil(Buffer.byteLength(metadata, "utf8") / bytesPerEstimatedToken) +
+            24;
+        }
+      }
+      return undefined;
+    }
+    if (key === "images") {return item === undefined ? undefined : "[image]";}
+    return item;
+  });
+  return Math.ceil(Buffer.byteLength(serialized, "utf8") / bytesPerEstimatedToken) +
+    attachmentTokens +
+    (hasAttachments ? 16 : 0);
 }

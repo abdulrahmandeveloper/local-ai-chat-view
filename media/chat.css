@@ -537,6 +537,7 @@ h1 {
 }
 
 .composer__input-shell {
+  position: relative;
   min-width: 0;
   padding: 6px;
   border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
@@ -582,7 +583,7 @@ h1 {
   flex: 1 1 auto;
   align-items: center;
   justify-content: space-between;
-  width: 100%;
+  width: auto;
   min-width: 0;
   gap: 4px;
 }
@@ -713,6 +714,197 @@ h1 {
   border-radius: var(--radius-2);
   background: var(--vscode-menu-background, var(--vscode-editor-background));
   box-shadow: 0 4px 12px var(--vscode-widget-shadow, transparent);
+}
+
+.model-menu__capabilities {
+  max-width: min(320px, calc(100vw - 32px));
+  padding: 6px 8px 4px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 10px;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.attachment-menu {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.attachment-menu > summary {
+  list-style: none;
+}
+
+.attachment-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.attachment-menu > summary svg {
+  width: 16px;
+  height: 16px;
+}
+
+.attachment-menu__items {
+  position: absolute;
+  z-index: 8;
+  bottom: calc(100% + 6px);
+  left: 0;
+  display: flex;
+  width: max-content;
+  max-width: min(280px, calc(100vw - 24px));
+  flex-direction: column;
+  padding: 4px;
+  border: 1px solid var(--vscode-panel-border);
+  border-radius: var(--radius-2);
+  background: var(--vscode-menu-background, var(--vscode-editor-background));
+  box-shadow: 0 4px 12px var(--vscode-widget-shadow, transparent);
+}
+
+.attachment-menu__items button,
+.mention-menu__option {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: flex-start;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-1);
+  color: var(--vscode-menu-foreground, var(--vscode-foreground));
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+.attachment-menu__items button:hover:enabled,
+.mention-menu__option:hover,
+.mention-menu__option--active {
+  background: var(
+    --vscode-menu-selectionBackground,
+    var(--vscode-list-hoverBackground, var(--vscode-toolbar-hoverBackground))
+  );
+  color: var(--vscode-menu-selectionForeground, var(--vscode-foreground));
+}
+
+.attachment-feedback {
+  padding: 4px 2px 6px;
+  color: var(--vscode-errorForeground);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.attachment-chips {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.attachment-chips--pending {
+  margin: 0 0 4px;
+}
+
+.attachment-chip {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 5px;
+  border: 1px solid var(--vscode-panel-border);
+  border-radius: var(--radius-1);
+  color: var(--vscode-descriptionForeground);
+  background: var(--vscode-sideBarSectionHeader-background, transparent);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.attachment-chip__name {
+  min-width: 0;
+  overflow: hidden;
+  color: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-chip__name--image,
+.attachment-chip__remove {
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+}
+
+.attachment-chip__name--image:hover,
+.attachment-chip__remove:hover {
+  color: var(--vscode-foreground);
+}
+
+.attachment-chip__remove {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  font-size: 15px;
+}
+
+.attachment-chip__preview {
+  display: block;
+  max-width: min(180px, 100%);
+  max-height: 120px;
+  border-radius: var(--radius-1);
+  object-fit: contain;
+}
+
+.context-estimate {
+  flex: 0 1 auto;
+  max-width: 48%;
+  overflow: hidden;
+  color: var(--vscode-descriptionForeground);
+  font-size: 10px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.context-estimate--warning {
+  color: var(--vscode-editorWarning-foreground, var(--vscode-errorForeground));
+}
+
+.mention-menu {
+  position: absolute;
+  z-index: 9;
+  bottom: calc(100% + 4px);
+  left: 0;
+  display: flex;
+  width: min(100%, 360px);
+  max-height: 240px;
+  flex-direction: column;
+  padding: 4px;
+  overflow: auto;
+  border: 1px solid var(--vscode-panel-border);
+  border-radius: var(--radius-2);
+  background: var(--vscode-menu-background, var(--vscode-editor-background));
+  box-shadow: 0 4px 12px var(--vscode-widget-shadow, transparent);
+}
+
+.mention-menu__option {
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mention-menu__label {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mention-menu__description {
+  color: var(--vscode-descriptionForeground);
+  font-size: 10px;
 }
 
 .model-menu__action {
