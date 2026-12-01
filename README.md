@@ -23,10 +23,20 @@ workspace, or add hidden prompt context.
 
 ## Requirements
 
-- Bun
-- Ollama running locally on port `11434`
+- VS Code 1.146 or later
+- Ollama running locally on port `11434` with at least one installed model
 
 The extension communicates only with `127.0.0.1:11434` and rejects HTTP redirects.
+
+## Install locally
+
+From VS Code’s Extensions view, run **Install from VSIX…** and select the
+extension file. Open **Local AI Chat** from the Activity Bar and select a model.
+
+To build a VSIX from source, install Bun and Node.js, run `bun install`, and
+run `bun run package:list` to inspect the included files. Run `bun run package`
+to create `local-ai-chat-view-0.1.0.vsix`. Bun and Node.js are build tools.
+The installed extension runs in VS Code’s extension host.
 
 ## Agent mode
 
@@ -87,11 +97,11 @@ before updating the global setting. The panel distinguishes the pending
 selection from the active location and reports unavailable storage without
 falling back to another directory.
 
-To use `/media/abdulrahman/Partition-D/local-ai-chat`, select **Custom directory**
-in **Settings → Storage**, enter or browse to that path, then apply and choose
-whether to move, copy, or leave existing sessions behind. Migration verifies
-copied session data before committing the setting, never overwrites matching
-sessions, and blocks writes while cross-window session locks are checked.
+To use a custom location, select **Custom directory** in **Settings → Storage**,
+enter or browse to the directory, then apply and choose whether to move, copy,
+or leave existing sessions behind. Migration verifies copied session data before
+committing the setting, never overwrites matching sessions, and blocks writes
+while cross-window session locks are checked.
 
 ## Manual testing
 
