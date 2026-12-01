@@ -1,0 +1,1 @@
+export const DEFAULT_AGENT_MAX_ITERATIONS = 8;
