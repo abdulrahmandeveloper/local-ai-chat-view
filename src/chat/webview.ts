@@ -5,6 +5,13 @@ import type {
   AgentPayload,
   ChatRequestPayload,
 } from "./shared/protocol/types/request.types";
+import {
+  applyExecutionUpdate,
+  beginWebviewRequest,
+  createWebviewState,
+  finishWebviewRequest,
+  restoreWebviewState,
+} from "./webview/state/webviewState";
 import { createWebviewBridge } from "./webview/bridge";
 import { isRecord } from "./shared/utilities/isRecord";
 import type {
@@ -22,7 +29,7 @@ import type {
   SessionStorageOperationState,
 } from "./shared/types/session.types";
 import { DEFAULT_CHAT_PREFERENCES } from "./shared/constants/preferences.constants";
-import type { ChatMode, ChatViewState, MentionOption, ModelInfo } from "./webview/types/webviewState.types";
+import type { MentionOption, ModelInfo } from "./webview/types/webviewState.types";
 import { createIcon } from "./icons";
 import { renderMarkdown } from "./markdown";
 import {
@@ -36,20 +43,7 @@ import {
 } from "./sessionStorageDraft";
 
 const bridge = createWebviewBridge();
-let state: ChatViewState = {
-  mode: DEFAULT_CHAT_PREFERENCES.mode,
-  chatConversation: [],
-  agentConversation: [],
-  systemPrompt: DEFAULT_CHAT_PREFERENCES.systemPrompt,
-  numCtx: DEFAULT_CHAT_PREFERENCES.numCtx,
-  historyEnabled: DEFAULT_CHAT_PREFERENCES.historyEnabled,
-  maxIterations: DEFAULT_CHAT_PREFERENCES.maxIterations,
-};
-let status: ChatStatus = "connecting";
-let models: ModelInfo[] = [];
-let activeRequestId: string | null = null;
-let pendingAttachments: AttachmentReference[] = [];
-let modelCapabilities: ModelCapabilities = { status: "unknown" };
+let state = createWebviewState();
 let attachmentPreviews = new Map<string, string>();
 let mentionOptions: MentionOption[] = [];
 let mentionQuery = "";
@@ -57,32 +51,15 @@ let mentionStart = -1;
 let mentionSearchTimer: ReturnType<typeof setTimeout> | undefined;
 let mentionSelectedIndex = 0;
 let currentMentionOptions: MentionOption[] = [];
-let activeMode: ChatMode = state.mode;
 let activeAssistantItem: HTMLLIElement | null = null;
 let latestUserItem: HTMLLIElement | null = null;
 let latestAssistantItem: HTMLLIElement | null = null;
 let latestAssistantCopyButton: HTMLButtonElement | null = null;
-let activeApproval: PendingToolApproval | null = null;
-let streamedContent = "";
-let streamedThinking = "";
-let activeInspector: InspectorSnapshot | undefined;
 let currentContextMemory: ContextMemory | undefined;
-let currentWorkspaceUri: string | undefined;
 let contextCompactionRunning = false;
-let activeInspectorRequestId: string | null = null;
 let streamRenderFrame: number | null = null;
-let sessions: ChatSessionSummary[] = [];
-let allSessions: ChatSessionSummary[] = [];
-let currentSessionId = "";
-let sessionReadOnly = false;
-let sessionStorageAvailable = false;
-let activeSessionStorage: SessionStorageInfo = {
-  path: "",
-  isDefault: true,
-  available: false,
-};
 let sessionStorageDraft: SessionStorageDraft =
-  createSessionStorageDraft(activeSessionStorage);
+  createSessionStorageDraft(state.sessionStorage);
 let storageOperationPending = false;
 let sessionSearchQuery = "";
 let renamingSessionId: string | null = null;
@@ -253,7 +230,7 @@ function requiredSvgElement(id: string): SVGSVGElement {
 }
 
 function saveState(): void {
-  if (sessionReadOnly) {
+  if (state.sessionReadOnly) {
     return;
   }
   const preferences: ChatPreferences = {
@@ -285,7 +262,7 @@ function saveState(): void {
 }
 
 function setStatus(nextStatus: ChatStatus, message?: string): void {
-  status = nextStatus;
+  state.status = nextStatus;
   connectionStatus.className = `status status--${nextStatus}`;
   if (message) {
     connectionStatus.title = message;
@@ -296,7 +273,7 @@ function setStatus(nextStatus: ChatStatus, message?: string): void {
     connecting: "Connecting to Ollama...",
     disconnected: "Ollama is not available",
     ready: "Connected",
-    generating: activeMode === "agent" ? "Agent working..." : "Generating...",
+    generating: state.activeMode === "agent" ? "Agent working..." : "Generating...",
     error: "Ollama error",
   };
   connectionStatus.textContent = message
@@ -327,18 +304,18 @@ function hasCurrentContextSummary(): boolean {
 }
 
 function updateControls(): void {
-  const generating = activeRequestId !== null;
-  const requestBusy = generating || status === "generating";
-  const readOnly = sessionReadOnly || !sessionStorageAvailable;
-  const hasModel = models.some((model) => model.name === modelSelect.value);
+  const generating = state.activeRequestId !== null;
+  const requestBusy = generating || state.status === "generating";
+  const readOnly = state.sessionReadOnly || !state.sessionStorage.available;
+  const hasModel = state.models.some((model) => model.name === modelSelect.value);
   const contextOverBudget = updateContextEstimate();
   const imageCapabilityMissing =
-    pendingAttachments.some((item) => item.kind === "image") &&
-    modelCapabilities.vision !== true;
+    state.pendingAttachments.some((item) => item.kind === "image") &&
+    state.modelCapabilities.vision !== true;
   const agentToolsUnsupported =
     modeSelect.value === "agent" &&
-    modelCapabilities.status === "known" &&
-    modelCapabilities.toolCalling === false;
+    state.modelCapabilities.status === "known" &&
+    state.modelCapabilities.toolCalling === false;
   contextEstimate.classList.toggle(
     "context-estimate--warning",
     contextOverBudget || imageCapabilityMissing || agentToolsUnsupported,
@@ -378,16 +355,16 @@ function updateControls(): void {
   const draftMode = sessionStorageDraft.mode;
   storageChange.disabled =
     storageBusy ||
-    !sessionStorageDraftNeedsApply(sessionStorageDraft, activeSessionStorage);
+    !sessionStorageDraftNeedsApply(sessionStorageDraft, state.sessionStorage);
   storageChange.textContent =
-    !activeSessionStorage.available &&
-    draftMode === (activeSessionStorage.isDefault ? "default" : "custom") &&
+    !state.sessionStorage.available &&
+    draftMode === (state.sessionStorage.isDefault ? "default" : "custom") &&
     (draftMode === "default" ||
-      sessionStorageDraft.customPath.trim() === activeSessionStorage.path)
+      sessionStorageDraft.customPath.trim() === state.sessionStorage.path)
       ? "Retry Storage"
       : "Apply Storage Changes";
   storageReset.disabled = storageBusy || draftMode === "default";
-  storageOpen.disabled = storageBusy || !activeSessionStorage.available;
+  storageOpen.disabled = storageBusy || !state.sessionStorage.available;
   storageBrowse.disabled = storageBusy || draftMode !== "custom";
   storagePath.disabled = storageBusy || draftMode !== "custom";
   storageModeDefault.disabled = storageBusy;
@@ -401,15 +378,15 @@ function updateControls(): void {
   sendButton.disabled = generating
     ? false
     : readOnly ||
-      status !== "ready" ||
+      state.status !== "ready" ||
       !hasModel ||
       (messageInput.value.trim().length === 0 &&
-        pendingAttachments.length === 0) ||
+        state.pendingAttachments.length === 0) ||
       contextOverBudget ||
       imageCapabilityMissing ||
       agentToolsUnsupported;
   const sendLabel = generating
-    ? activeMode === "agent"
+    ? state.activeMode === "agent"
       ? "Stop agent"
       : "Stop generation"
     : modeSelect.value === "agent"
@@ -448,8 +425,7 @@ function renderSessionStorageDraft(): void {
 }
 
 function renderSessionStorage(info: SessionStorageInfo): void {
-  activeSessionStorage = info;
-  sessionStorageAvailable = info.available;
+  state.sessionStorage = info;
   sessionStorageDraft = synchronizeSessionStorageDraft(
     sessionStorageDraft,
     info,
@@ -493,8 +469,6 @@ function renderStorageOperation(
     storageOperationStatus.classList.add("storage-operation-status--success");
   }
   if (state === "succeeded" && info) {
-    activeSessionStorage = info;
-    sessionStorageAvailable = info.available;
     sessionStorageDraft = createSessionStorageDraft(info);
     renderSessionStorage(info);
   } else {
@@ -505,12 +479,12 @@ function renderStorageOperation(
 function renderSessions(): void {
   sessionList.replaceChildren();
   const query = sessionSearchQuery.trim().toLocaleLowerCase();
-  const filtered = allSessions.filter((session) =>
+  const filtered = state.sessions.filter((session) =>
     session.title.toLocaleLowerCase().includes(query),
   );
   sessionEmpty.hidden = filtered.length > 0;
   sessionEmpty.textContent =
-    allSessions.length === 0 && !query
+    state.sessions.length === 0 && !query
       ? "No conversations yet."
       : "No conversations match your search.";
   const groups = new Map<string, ChatSessionSummary[]>();
@@ -540,10 +514,10 @@ function renderSessions(): void {
       button.className = "session-entry";
       button.title = `${session.title} · ${new Date(session.updatedAt).toLocaleString()}`;
       button.disabled =
-        activeRequestId !== null ||
-        status === "generating" ||
-        session.id === currentSessionId;
-      if (session.id === currentSessionId) {
+        state.activeRequestId !== null ||
+        state.status === "generating" ||
+        session.id === state.currentSessionId;
+      if (session.id === state.currentSessionId) {
         button.classList.add("session-entry--current");
         button.setAttribute("aria-current", "page");
       }
@@ -589,7 +563,7 @@ function renderSessions(): void {
       body.append(title, meta);
       button.append(icon, body);
       button.addEventListener("click", () => {
-        if (activeRequestId) {
+        if (state.activeRequestId) {
           return;
         }
         bridge.postMessage({
@@ -664,8 +638,8 @@ function createSessionMenu(session: ChatSessionSummary): HTMLDetailsElement {
   remove.textContent = "Delete";
   remove.disabled =
     Boolean(session.readOnly) ||
-    (session.id === currentSessionId &&
-      (activeRequestId !== null || status === "generating"));
+    (session.id === state.currentSessionId &&
+      (state.activeRequestId !== null || state.status === "generating"));
   remove.addEventListener("click", () => {
     menu.open = false;
     bridge.postMessage({
@@ -853,7 +827,7 @@ function scrollToLatest(): void {
       messageList.scrollTop -
       messageList.clientHeight <
     100;
-  if (nearBottom || activeRequestId) {
+  if (nearBottom || state.activeRequestId) {
     messageList.scrollTop = messageList.scrollHeight;
   }
 }
@@ -935,10 +909,10 @@ function createAttachmentChips(
 
 function renderPendingAttachments(): void {
   pendingAttachmentsElement.replaceChildren();
-  pendingAttachmentsElement.hidden = pendingAttachments.length === 0;
-  if (pendingAttachments.length > 0) {
+  pendingAttachmentsElement.hidden = state.pendingAttachments.length === 0;
+  if (state.pendingAttachments.length > 0) {
     pendingAttachmentsElement.append(
-      createAttachmentChips(pendingAttachments, true),
+      createAttachmentChips(state.pendingAttachments, true),
     );
   }
   updateControls();
@@ -1077,7 +1051,7 @@ function updateContextEstimate(): boolean {
   const promptBytes = new TextEncoder().encode(
     `${state.systemPrompt}\n${prompt}`,
   ).byteLength;
-  const attachmentsCost = pendingAttachments.reduce(
+  const attachmentsCost = state.pendingAttachments.reduce(
     (total, item) => total + item.estimatedContextCostTokens,
     0,
   );
@@ -1096,18 +1070,18 @@ function updateContextEstimate(): boolean {
 }
 
 function modelCapabilitySummary(): string {
-  if (modelCapabilities.status === "unknown") {
+  if (state.modelCapabilities.status === "unknown") {
     return "Capabilities: unknown";
   }
   const label = (name: string, value: boolean | undefined): string =>
     `${name} ${value === true ? "yes" : value === false ? "no" : "?"}`;
   return [
     "Capabilities:",
-    label("completion", modelCapabilities.completion),
-    label("vision", modelCapabilities.vision),
-    label("tools", modelCapabilities.toolCalling),
-    label("thinking", modelCapabilities.thinking),
-    label("embeddings", modelCapabilities.embeddings),
+    label("completion", state.modelCapabilities.completion),
+    label("vision", state.modelCapabilities.vision),
+    label("tools", state.modelCapabilities.toolCalling),
+    label("thinking", state.modelCapabilities.thinking),
+    label("embeddings", state.modelCapabilities.embeddings),
   ].join(" · ");
 }
 
@@ -1122,28 +1096,28 @@ function scheduleStreamRender(): void {
 }
 
 function renderStreamedAssistant(): void {
-  if (!streamedContent && !streamedThinking) {
+  if (!state.streamedContent && !state.streamedThinking) {
     return;
   }
   if (!activeAssistantItem) {
     activeAssistantItem = appendMessage(
       "assistant",
-      streamedContent,
-      streamedThinking,
+      state.streamedContent,
+      state.streamedThinking,
     );
     return;
   }
-  activeAssistantItem.dataset.rawMarkdown = streamedContent;
-  if (streamedThinking) {
-    appendThinking(activeAssistantItem, streamedThinking);
+  activeAssistantItem.dataset.rawMarkdown = state.streamedContent;
+  if (state.streamedThinking) {
+    appendThinking(activeAssistantItem, state.streamedThinking);
   }
   const content =
     activeAssistantItem.querySelector<HTMLDivElement>(".message__content");
   if (content) {
-    renderMarkdown(content, streamedContent, copyText);
+    renderMarkdown(content, state.streamedContent, copyText);
   }
   if (latestAssistantCopyButton) {
-    latestAssistantCopyButton.disabled = streamedContent.length === 0;
+    latestAssistantCopyButton.disabled = state.streamedContent.length === 0;
   }
 }
 
@@ -1234,15 +1208,8 @@ function restoreLatestCopyButton(): void {
   actions?.append(latestAssistantCopyButton);
 }
 
-function renderInspector(
-  inspector: InspectorSnapshot,
-  appendEvents = false,
-): void {
-  const events =
-    appendEvents && activeInspector
-      ? [...activeInspector.events, ...inspector.events].slice(-300)
-      : inspector.events;
-  activeInspector = { ...inspector, events };
+function renderInspector(inspector: InspectorSnapshot): void {
+  const { events } = inspector;
   if (inspector.request) {
     inspectorContent.textContent = JSON.stringify(inspector.request, null, 2);
   }
@@ -1309,8 +1276,7 @@ function renderInspector(
   updateExecutionState(inspector.phase);
 }
 
-function renderApproval(approval: PendingToolApproval | undefined): void {
-  activeApproval = approval ?? null;
+function renderApproval(approval: PendingToolApproval | null): void {
   if (!approval) {
     approvalPanel.hidden = true;
     return;
@@ -1325,23 +1291,13 @@ function renderApproval(approval: PendingToolApproval | undefined): void {
 
 function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
   cancelStreamRender();
-  if (currentSessionId !== snapshot.currentSessionId) {
+  if (state.currentSessionId !== snapshot.currentSessionId) {
     attachmentPreviews.clear();
   }
-  sessions = snapshot.sessions;
-  allSessions = snapshot.sessions;
-  currentSessionId = snapshot.currentSessionId;
-  sessionReadOnly = snapshot.sessionReadOnly;
-  pendingAttachments = snapshot.pendingAttachments;
-  modelCapabilities = snapshot.modelCapabilities ?? { status: "unknown" };
+  state = restoreWebviewState(snapshot);
   modelCapabilitiesElement.textContent = modelCapabilitySummary();
   modelCapabilitiesElement.title = modelCapabilitiesElement.textContent;
-  renderSessionStorage(snapshot.sessionStorage);
-  state = {
-    ...snapshot.preferences,
-    chatConversation: snapshot.chatConversation,
-    agentConversation: snapshot.agentConversation,
-  };
+  renderSessionStorage(state.sessionStorage);
   contextLength.value = String(state.numCtx);
   temperatureInput.value =
     state.temperature === undefined ? "" : String(state.temperature);
@@ -1352,24 +1308,20 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
   systemPrompt.value = state.systemPrompt;
   historyEnabled.checked = state.historyEnabled;
   modeSelect.value = state.mode;
-  activeMode = snapshot.activeExecution?.mode ?? state.mode;
-  state.chatConversation = snapshot.chatConversation;
-  state.agentConversation = snapshot.agentConversation;
-  models = snapshot.models;
   modelSelect.replaceChildren();
-  if (models.length === 0) {
+  if (state.models.length === 0) {
     modelSelect.add(new Option("No models installed", ""));
   } else {
-    for (const model of models) {
+    for (const model of state.models) {
       modelSelect.add(new Option(model.name, model.name));
     }
     if (
       state.selectedModel &&
-      models.some((model) => model.name === state.selectedModel)
+      state.models.some((model) => model.name === state.selectedModel)
     ) {
       modelSelect.value = state.selectedModel;
     } else {
-      modelSelect.value = models[0].name;
+      modelSelect.value = state.models[0].name;
     }
   }
 
@@ -1405,10 +1357,6 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
 
   const execution: ActiveExecutionSnapshot | undefined =
     snapshot.activeExecution;
-  activeRequestId = execution?.active ? execution.requestId : null;
-  activeInspectorRequestId = execution?.requestId ?? null;
-  streamedContent = execution?.streamedContent ?? "";
-  streamedThinking = execution?.streamedThinking ?? "";
   activeAssistantItem = null;
   if (
     execution &&
@@ -1416,26 +1364,23 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
       execution.phase === "cancelled" ||
       execution.phase === "failed")
   ) {
-    if (streamedContent || streamedThinking) {
+    if (state.streamedContent || state.streamedThinking) {
       activeAssistantItem = appendMessage(
         "assistant",
-        streamedContent,
-        streamedThinking,
+        state.streamedContent,
+        state.streamedThinking,
       );
     }
   }
-  if (execution) {
-    renderInspector(execution.inspector);
-  } else if (snapshot.lastInspector) {
-    activeInspector = undefined;
-    inspectorContent.textContent =
-      "The exact request payload was not persisted.";
-    renderInspector(snapshot.lastInspector);
+  if (state.activeInspector) {
+    if (!execution) {
+      inspectorContent.textContent = "The exact request payload was not persisted.";
+    }
+    renderInspector(state.activeInspector);
   } else if (
     snapshot.executionStatus === "running" ||
     snapshot.executionStatus === "awaiting-approval"
   ) {
-    activeInspector = undefined;
     inspectorContent.textContent =
       "The previous execution was active in another window.";
     inspectorMetrics.textContent =
@@ -1448,7 +1393,6 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
         : "processing-request",
     );
   } else {
-    activeInspector = undefined;
     inspectorContent.textContent = "No request submitted yet.";
     inspectorMetrics.textContent = "No request metrics yet.";
     inspectorTimeline.textContent = "No execution events yet.";
@@ -1462,9 +1406,9 @@ function applyStateSnapshot(snapshot: WebviewStateSnapshot): void {
           : "idle",
     );
   }
-  agentStatus.hidden = !activeRequestId || activeMode !== "agent";
+  agentStatus.hidden = !state.activeRequestId || state.activeMode !== "agent";
   placeExecutionStatus();
-  renderApproval(snapshot.pendingApproval);
+  renderApproval(state.activeApproval);
   if (snapshot.sessionStorage.available) {
     setStatus(snapshot.status);
   } else {
@@ -1491,24 +1435,16 @@ bridge.subscribe((data) => {
   } else if (data.type === "sessionStorageOperation") {
     renderStorageOperation(data.state, data.message, data.info);
   } else if (data.type === "sessions" || data.type === "sessionsUpdated") {
-    if (data.type === "sessions") {
-      sessions = data.sessions;
-      allSessions = data.sessions;
-    } else {
-      if (data.query === sessionSearchQuery) {
-        sessions = data.sessions;
-      }
-      if (data.query === "") {
-        allSessions = data.sessions;
-      }
+    if (data.type === "sessions" || data.query === "") {
+      state.sessions = data.sessions;
     }
-    currentSessionId = data.currentSessionId;
+    state.currentSessionId = data.currentSessionId;
     renderSessions();
   } else if (data.type === "sessionError") {
     showSessionError(data.message);
   } else if (data.type === "attachmentsUpdated") {
-    if (data.sessionId === currentSessionId) {
-      pendingAttachments = data.attachments;
+    if (data.sessionId === state.currentSessionId) {
+      state.pendingAttachments = data.attachments;
       clearAttachmentError();
       renderPendingAttachments();
     }
@@ -1536,19 +1472,20 @@ bridge.subscribe((data) => {
     }
   } else if (data.type === "modelCapabilities") {
     if (data.model === modelSelect.value) {
-      modelCapabilities = data.capabilities;
+      state.modelCapabilities = data.capabilities;
       modelCapabilitiesElement.textContent = modelCapabilitySummary();
       modelCapabilitiesElement.title = modelCapabilitiesElement.textContent;
       updateControls();
     }
   } else if (data.type === "inspectorUpdate") {
-    if (data.requestId === activeInspectorRequestId) {
-      renderInspector(data.inspector, true);
+    state = applyExecutionUpdate(state, data);
+    if (data.requestId === state.activeInspectorRequestId && state.activeInspector) {
+      renderInspector(state.activeInspector);
     }
   } else if (data.type === "status") {
     setStatus(data.status, data.message);
   } else if (data.type === "models") {
-    models = data.models.filter(
+    state.models = data.models.filter(
       (model): model is ModelInfo =>
         isRecord(model) &&
         typeof model.name === "string" &&
@@ -1557,20 +1494,20 @@ bridge.subscribe((data) => {
         typeof model.modifiedAt === "string",
     );
     modelSelect.replaceChildren();
-    if (models.length === 0) {
+    if (state.models.length === 0) {
       modelSelect.add(new Option("No models installed", ""));
     } else {
-      for (const model of models) {
+      for (const model of state.models) {
         modelSelect.add(new Option(model.name, model.name));
       }
       if (
         state.selectedModel &&
-        models.some((model) => model.name === state.selectedModel)
+        state.models.some((model) => model.name === state.selectedModel)
       ) {
         modelSelect.value = state.selectedModel;
       } else {
-        modelSelect.value = models[0].name;
-        state.selectedModel = models[0].name;
+        modelSelect.value = state.models[0].name;
+        state.selectedModel = state.models[0].name;
         saveState();
       }
       bridge.postMessage({
@@ -1580,30 +1517,23 @@ bridge.subscribe((data) => {
     }
     updateControls();
   } else if (data.type === "chatChunk") {
-    if (data.requestId !== activeRequestId) {
+    if (data.requestId !== state.activeRequestId) {
       return;
     }
-    streamedContent += data.content;
-    streamedThinking += data.thinking;
+    state = applyExecutionUpdate(state, data);
     scheduleStreamRender();
   } else if (data.type === "chatDone") {
-    if (data.requestId !== activeRequestId) {
+    if (data.requestId !== state.activeRequestId) {
       return;
     }
-    state.chatConversation.push({
-      role: "assistant",
-      content: streamedContent,
-      thinking: streamedThinking || undefined,
-    });
+    state = applyExecutionUpdate(state, data);
     saveState();
     finishActiveRequest();
   } else if (data.type === "agentDone") {
-    if (data.requestId !== activeRequestId) {
+    if (data.requestId !== state.activeRequestId) {
       return;
     }
-    state.agentConversation = data.messages.filter(
-      (message) => message.role !== "system",
-    );
+    state = applyExecutionUpdate(state, data);
     const finalMessage = [...data.messages]
       .reverse()
       .find((message) => message.role === "assistant" && message.content);
@@ -1613,27 +1543,25 @@ bridge.subscribe((data) => {
     saveState();
     finishActiveRequest();
   } else if (data.type === "agentHistory") {
-    if (data.requestId !== activeRequestId) {
+    if (data.requestId !== state.activeRequestId) {
       return;
     }
-    state.agentConversation = data.messages.filter(
-      (message) => message.role !== "system",
-    );
+    state = applyExecutionUpdate(state, data);
     saveState();
   } else if (data.type === "chatError") {
-    if (data.requestId !== activeRequestId) {
+    if (data.requestId !== state.activeRequestId) {
       return;
     }
     appendMessage("error", `Error: ${data.message}`);
     finishActiveRequest();
   } else if (data.type === "chatCancelled") {
-    if (data.requestId !== activeRequestId) {
+    if (data.requestId !== state.activeRequestId) {
       return;
     }
     appendMessage("assistant", "Generation cancelled.");
     finishActiveRequest();
   } else if (data.type === "agentStatus") {
-    if (data.status.requestId !== activeRequestId) {
+    if (data.status.requestId !== state.activeRequestId) {
       return;
     }
     agentStatus.hidden = false;
@@ -1642,12 +1570,13 @@ bridge.subscribe((data) => {
       `iteration ${data.status.iteration}`;
     placeExecutionStatus();
   } else if (data.type === "toolApproval") {
-    if (data.approval.requestId !== activeRequestId) {
+    if (data.approval.requestId !== state.activeRequestId) {
       return;
     }
-    renderApproval(data.approval);
+    state.activeApproval = data.approval;
+    renderApproval(state.activeApproval);
   } else if (data.type === "toolResult") {
-    if (data.requestId !== activeRequestId) {
+    if (data.requestId !== state.activeRequestId) {
       return;
     }
     const outcome =
@@ -1664,10 +1593,10 @@ bridge.subscribe((data) => {
       data.targetPath,
     );
   } else if (data.type === "requestInspector") {
-    if (data.requestId !== activeRequestId) {
+    if (data.requestId !== state.activeRequestId) {
       return;
     }
-    activeInspectorRequestId = data.requestId;
+    state.activeInspectorRequestId = data.requestId;
     inspectorContent.textContent = JSON.stringify(data.request, null, 2);
   }
   updateControls();
@@ -1676,11 +1605,8 @@ bridge.subscribe((data) => {
 function finishActiveRequest(): void {
   cancelStreamRender();
   renderStreamedAssistant();
-  activeRequestId = null;
+  state = finishWebviewRequest(state);
   activeAssistantItem = null;
-  activeApproval = null;
-  streamedContent = "";
-  streamedThinking = "";
   approvalPanel.hidden = true;
   agentStatus.hidden = true;
   placeExecutionStatus();
@@ -1713,12 +1639,12 @@ function readNumber(
 }
 
 function submitApproval(approved: boolean): void {
-  if (!activeApproval) {
+  if (!state.activeApproval) {
     return;
   }
   bridge.postMessage({
     type: "approveTool",
-    approvalId: activeApproval.approvalId,
+    approvalId: state.activeApproval.approvalId,
     approved,
   });
   approvalPanel.hidden = true;
@@ -1727,7 +1653,7 @@ function submitApproval(approved: boolean): void {
   agentStatus.textContent = approved
     ? "Approval granted; applying change..."
     : "Change rejected.";
-  activeApproval = null;
+  state.activeApproval = null;
 }
 
 messageInput.addEventListener("input", () => {
@@ -1767,12 +1693,12 @@ messageInput.addEventListener("keydown", (event) => {
 modelSelect.addEventListener("change", () => {
   state.selectedModel =
     modelSelect.value &&
-    models.some((model) => model.name === modelSelect.value)
+    state.models.some((model) => model.name === modelSelect.value)
       ? modelSelect.value
       : undefined;
   saveState();
   if (modelSelect.value) {
-    modelCapabilities = { status: "unknown" };
+    state.modelCapabilities = { status: "unknown" };
     modelCapabilitiesElement.textContent = modelCapabilitySummary();
     bridge.postMessage({
       type: "getModelCapabilities",
@@ -1784,7 +1710,7 @@ modelSelect.addEventListener("change", () => {
 
 modeSelect.addEventListener("change", () => {
   state.mode = modeSelect.value === "agent" ? "agent" : "chat";
-  activeMode = state.mode;
+  state.activeMode = state.mode;
   saveState();
   updateControls();
 });
@@ -1887,13 +1813,13 @@ inspectorClose.addEventListener("click", () =>
 );
 
 sendButton.addEventListener("click", (event) => {
-  if (!activeRequestId) {
+  if (!state.activeRequestId) {
     return;
   }
   event.preventDefault();
   bridge.postMessage({
     type: "cancel",
-    requestId: activeRequestId,
+    requestId: state.activeRequestId,
   });
 });
 
@@ -2086,38 +2012,37 @@ storageReset.addEventListener("click", () => {
 
 chatForm.addEventListener("submit", (event) => {
   event.preventDefault();
-  if (activeRequestId) {
+  if (state.activeRequestId) {
     return;
   }
   if (
-    status !== "ready" ||
-    activeRequestId ||
+    state.status !== "ready" ||
+    state.activeRequestId ||
     !modelSelect.value ||
-    !models.some((model) => model.name === modelSelect.value)
+    !state.models.some((model) => model.name === modelSelect.value)
   ) {
     return;
   }
   const text = messageInput.value.trim();
-  if (!text && pendingAttachments.length === 0) {
+  if (!text && state.pendingAttachments.length === 0) {
     return;
   }
-  const attachmentIds = pendingAttachments.map((item) => item.id);
-  const submittedAttachments = [...pendingAttachments];
+  const attachmentIds = state.pendingAttachments.map((item) => item.id);
+  const submittedAttachments = [...state.pendingAttachments];
 
-  activeMode = modeSelect.value === "agent" ? "agent" : "chat";
   const requestId = createRequestId();
-  activeRequestId = requestId;
-  activeInspectorRequestId = requestId;
-  activeInspector = undefined;
-  streamedContent = "";
-  streamedThinking = "";
+  state = beginWebviewRequest(
+    state,
+    requestId,
+    modeSelect.value === "agent" ? "agent" : "chat",
+  );
   activeAssistantItem = null;
   messageInput.value = "";
   resizeMessageInput();
   setStatus("generating");
   saveState();
 
-  if (activeMode === "chat") {
+  if (state.activeMode === "chat") {
     state.chatConversation.push({
       role: "user",
       content: text,
