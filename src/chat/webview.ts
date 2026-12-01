@@ -1,4 +1,5 @@
-import type { AgentMessage, PendingToolApproval } from "../agent/types/agent.types";
+import { mountApprovalPanel } from "./webview/components/ApprovalPanel";
+import type { AgentMessage } from "../agent/types/agent.types";
 import type { AttachmentReference, ModelCapabilities } from "../attachments/types/attachment.types";
 import type { ChatPayload } from "../integrations/ollama/types/payload.types";
 import type {
@@ -167,12 +168,10 @@ export function mountChatView(controller: WebviewController) {
   const clearContextSummaryButton = requiredElement<HTMLButtonElement>(
     "clear-context-summary-button",
   );
-  const approvalPanel = requiredElement<HTMLElement>("approval-panel");
-  const approvalOperation = requiredElement<HTMLDivElement>("approval-operation");
-  const approvalPath = requiredElement<HTMLElement>("approval-path");
-  const approvalDiff = requiredElement<HTMLPreElement>("approval-diff");
-  const approveButton = requiredElement<HTMLButtonElement>("approve-button");
-  const rejectButton = requiredElement<HTMLButtonElement>("reject-button");
+  const approvalPanel = mountApprovalPanel(
+    requiredElement<HTMLElement>("approval-panel"),
+    submitApproval,
+  );
   const attachmentMenu = requiredElement<HTMLDetailsElement>("attachment-menu");
   const pendingAttachmentsElement = requiredElement<HTMLDivElement>(
     "pending-attachments",
@@ -1269,19 +1268,6 @@ export function mountChatView(controller: WebviewController) {
     updateExecutionState(inspector.phase);
   }
 
-  function renderApproval(approval: PendingToolApproval | null): void {
-    if (!approval) {
-      approvalPanel.hidden = true;
-      return;
-    }
-    approvalOperation.textContent = `${approval.operation} requested by ${approval.toolName}`;
-    approvalPath.textContent = approval.targetPath;
-    approvalDiff.textContent = approval.diff;
-    approvalPanel.hidden = false;
-    approveButton.disabled = false;
-    rejectButton.disabled = false;
-  }
-
   function renderStateSnapshot(snapshot: WebviewStateSnapshot, previousSessionId: string): void {
     cancelStreamRender();
     if (previousSessionId !== snapshot.currentSessionId) {
@@ -1400,7 +1386,7 @@ export function mountChatView(controller: WebviewController) {
     }
     agentStatus.hidden = !controller.state.activeRequestId || controller.state.activeMode !== "agent";
     placeExecutionStatus();
-    renderApproval(controller.state.activeApproval);
+    approvalPanel.update(controller.state.activeApproval);
     if (snapshot.sessionStorage.available) {
       setStatus(snapshot.status);
     } else {
@@ -1561,7 +1547,7 @@ export function mountChatView(controller: WebviewController) {
         return;
       }
       controller.state.activeApproval = data.approval;
-      renderApproval(controller.state.activeApproval);
+      approvalPanel.update(controller.state.activeApproval);
     } else if (data.type === "toolResult") {
       if (data.requestId !== controller.state.activeRequestId) {
         return;
@@ -1594,7 +1580,7 @@ export function mountChatView(controller: WebviewController) {
     renderStreamedAssistant();
     controller.finishRequest();
     activeAssistantItem = null;
-    approvalPanel.hidden = true;
+    approvalPanel.update(null);
     agentStatus.hidden = true;
     placeExecutionStatus();
     messageInput.focus();
@@ -1625,18 +1611,15 @@ export function mountChatView(controller: WebviewController) {
     return value;
   }
 
-  function submitApproval(approved: boolean): void {
-    if (!controller.state.activeApproval) {
+  function submitApproval(approvalId: string, approved: boolean): void {
+    if (controller.state.activeApproval?.approvalId !== approvalId) {
       return;
     }
     controller.send({
       type: "approveTool",
-      approvalId: controller.state.activeApproval.approvalId,
+      approvalId,
       approved,
     });
-    approvalPanel.hidden = true;
-    approveButton.disabled = true;
-    rejectButton.disabled = true;
     agentStatus.textContent = approved
       ? "Approval granted; applying change..."
       : "Change rejected.";
@@ -1812,9 +1795,6 @@ export function mountChatView(controller: WebviewController) {
 
   newConversationButton.addEventListener("click", requestNewSession);
   sessionNewButton.addEventListener("click", requestNewSession);
-
-  approveButton.addEventListener("click", () => submitApproval(true));
-  rejectButton.addEventListener("click", () => submitApproval(false));
 
   attachmentMenu.addEventListener("click", (event) => {
     const target = event.target;
@@ -2108,5 +2088,5 @@ export function mountChatView(controller: WebviewController) {
     }
   });
 
-  return handleResponse;
+  return { handleResponse, dispose: approvalPanel.dispose };
 }
