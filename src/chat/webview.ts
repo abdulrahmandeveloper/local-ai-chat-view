@@ -1,3 +1,4 @@
+import { mountSettingsPanel } from "./webview/components/SettingsPanel";
 import { mountSessionPanel } from "./webview/components/SessionPanel";
 import { mountInspectorPanel } from "./webview/components/InspectorPanel";
 import { formatBytes } from "./webview/utilities/formatMetrics";
@@ -29,10 +30,6 @@ import type {
 } from "./shared/types/inspector.types";
 import type { ConversationMessage } from "./shared/types/message.types";
 import type { ChatPreferences } from "./shared/types/preferences.types";
-import type {
-  SessionStorageInfo,
-  SessionStorageOperationState,
-} from "./shared/types/session.types";
 import { DEFAULT_CHAT_PREFERENCES } from "./shared/constants/preferences.constants";
 import type {
   ChatMode,
@@ -42,16 +39,6 @@ import type {
 } from "./webview/types/webviewState.types";
 import { createIcon } from "./icons";
 import { renderMarkdown } from "./markdown";
-import {
-  createSessionStorageDraft,
-  sessionStorageDraftNeedsApply,
-  SessionStorageDraft,
-  SessionStorageMode,
-  synchronizeSessionStorageDraft,
-  updateSessionStorageMode,
-  updateSessionStoragePath,
-} from "./sessionStorageDraft";
-
 export function mountChatView(controller: WebviewController) {
   let attachmentPreviews = new Map<string, string>();
   let mentionOptions: MentionOption[] = [];
@@ -65,11 +52,6 @@ export function mountChatView(controller: WebviewController) {
   let latestAssistantItem: HTMLLIElement | null = null;
   let latestAssistantCopyButton: HTMLButtonElement | null = null;
   let streamRenderFrame: number | null = null;
-  let sessionStorageDraft: SessionStorageDraft = createSessionStorageDraft(
-    controller.state.sessionStorage,
-  );
-  let storageOperationPending = false;
-
   const header = mountChatHeader(document, {
     onModelChange: changeModel,
     onModeChange: changeMode,
@@ -96,69 +78,29 @@ export function mountChatView(controller: WebviewController) {
       onDelete: (sessionId) => controller.send({ type: "deleteSession", sessionId }),
     },
   );
-  const settingsPanel = requiredElement<HTMLDetailsElement>("settings-panel");
+  const settings = mountSettingsPanel(
+    requiredElement<HTMLDetailsElement>("settings-panel"),
+    controller.state.sessionStorage,
+    {
+      onClose: () => setAuxiliaryPanel("settings", false),
+      onPreferencesChange: (patch) => {
+        Object.assign(controller.state, patch);
+        saveState();
+        updateControls();
+      },
+      onBrowseStorage: () => controller.send({ type: "browseSessionStorage" }),
+      onApplyStorage: (isDefault, path) => controller.send({ type: "changeSessionStorage", isDefault, path }),
+      onOpenStorage: () => controller.send({ type: "openSessionStorage" }),
+    },
+  );
   const inspector = mountInspectorPanel(requiredElement<HTMLDetailsElement>("inspector"), {
     onClose: () => setAuxiliaryPanel("inspector", false),
     onCompact: () => controller.send({ type: "compactContext" }),
     onClearSummary: () => controller.send({ type: "clearContextSummary" }),
   });
-  const settingsClose = requiredElement<HTMLButtonElement>("settings-close");
-  const settingsInferenceTab = requiredElement<HTMLButtonElement>(
-    "settings-tab-inference",
-  );
-  const settingsStorageTab = requiredElement<HTMLButtonElement>(
-    "settings-tab-storage",
-  );
-  const settingsInferencePanel =
-    requiredElement<HTMLElement>("settings-inference");
-  const settingsStoragePanel = requiredElement<HTMLElement>("settings-storage");
   const executionStatus = requiredElement<HTMLLIElement>("execution-status");
   const executionState = requiredElement<HTMLSpanElement>("execution-state");
   const agentStatus = requiredElement<HTMLSpanElement>("agent-status");
-  const contextLength = requiredElement<HTMLInputElement>("context-length");
-  const temperatureInput = requiredElement<HTMLInputElement>("temperature");
-  const maxOutput = requiredElement<HTMLInputElement>("max-output");
-  const maxIterations = requiredElement<HTMLInputElement>("max-iterations");
-  const autoCompactContext = requiredElement<HTMLInputElement>(
-    "auto-compact-context",
-  );
-  const compactionThreshold = requiredElement<HTMLInputElement>(
-    "context-compaction-threshold",
-  );
-  const reservedOutputTokens = requiredElement<HTMLInputElement>(
-    "reserved-output-tokens",
-  );
-  const summaryTokenBudget = requiredElement<HTMLInputElement>(
-    "summary-token-budget",
-  );
-  const iterationsSetting =
-    requiredElement<HTMLLabelElement>("iterations-setting");
-  const reasoningEffort =
-    requiredElement<HTMLSelectElement>("reasoning-effort");
-  const systemPrompt = requiredElement<HTMLTextAreaElement>("system-prompt");
-  const historyEnabled = requiredElement<HTMLInputElement>("history-enabled");
-  const storageModeDefault = requiredElement<HTMLInputElement>(
-    "storage-mode-default",
-  );
-  const storageModeCustom = requiredElement<HTMLInputElement>(
-    "storage-mode-custom",
-  );
-  const storageCustomFields = requiredElement<HTMLDivElement>(
-    "storage-custom-fields",
-  );
-  const storageCurrent = requiredElement<HTMLElement>("storage-current");
-  const storageAvailability = requiredElement<HTMLParagraphElement>(
-    "storage-availability",
-  );
-  const storageStatus = requiredElement<HTMLParagraphElement>("storage-status");
-  const storagePath = requiredElement<HTMLInputElement>("storage-path");
-  const storageBrowse = requiredElement<HTMLButtonElement>("storage-browse");
-  const storageChange = requiredElement<HTMLButtonElement>("storage-change");
-  const storageOpen = requiredElement<HTMLButtonElement>("storage-open");
-  const storageReset = requiredElement<HTMLButtonElement>("storage-reset");
-  const storageOperationStatus = requiredElement<HTMLDivElement>(
-    "storage-operation-status",
-  );
   const approvalPanel = mountApprovalPanel(
     requiredElement<HTMLElement>("approval-panel"),
     submitApproval,
@@ -173,32 +115,7 @@ export function mountChatView(controller: WebviewController) {
   const contextEstimate = requiredElement<HTMLSpanElement>("context-estimate");
   const mentionMenu = requiredElement<HTMLDivElement>("mention-menu");
 
-  contextLength.value = String(controller.state.numCtx);
-  temperatureInput.value =
-    controller.state.temperature === undefined
-      ? ""
-      : String(controller.state.temperature);
-  maxOutput.value =
-    controller.state.numPredict === undefined
-      ? ""
-      : String(controller.state.numPredict);
-  maxIterations.value = String(controller.state.maxIterations);
-  autoCompactContext.checked = controller.state.autoCompactContext !== false;
-  compactionThreshold.value = String(
-    controller.state.contextCompactionThreshold ??
-      DEFAULT_CHAT_PREFERENCES.contextCompactionThreshold,
-  );
-  reservedOutputTokens.value = String(
-    controller.state.reservedOutputTokens ??
-      DEFAULT_CHAT_PREFERENCES.reservedOutputTokens,
-  );
-  summaryTokenBudget.value = String(
-    controller.state.summaryTokenBudget ??
-      DEFAULT_CHAT_PREFERENCES.summaryTokenBudget,
-  );
-  reasoningEffort.value = controller.state.reasoningEffort ?? "";
-  systemPrompt.value = controller.state.systemPrompt;
-  historyEnabled.checked = controller.state.historyEnabled;
+  settings.setPreferences(controller.state);
   header.setMode(controller.state.mode);
 
   function requiredElement<T extends HTMLElement>(id: string): T {
@@ -300,52 +217,13 @@ export function mountChatView(controller: WebviewController) {
     }
     messageInput.disabled = readOnly;
     header.setDisabled(requestBusy, readOnly);
+    settings.setControls(requestBusy || readOnly, generating, header.selectedMode);
     sessions.update(controller.state.sessions, controller.state.currentSessionId, requestBusy, readOnly);
-    contextLength.disabled = requestBusy || readOnly;
-    temperatureInput.disabled = requestBusy || readOnly;
-    maxOutput.disabled = requestBusy || readOnly;
-    maxIterations.disabled = requestBusy || readOnly;
-    autoCompactContext.disabled = requestBusy || readOnly;
-    compactionThreshold.disabled = requestBusy || readOnly;
-    reservedOutputTokens.disabled = requestBusy || readOnly;
-    summaryTokenBudget.disabled = requestBusy || readOnly;
-    reasoningEffort.disabled = requestBusy || readOnly;
-    systemPrompt.disabled = requestBusy || readOnly;
-    historyEnabled.disabled = requestBusy || readOnly;
     const { contextMemory, mode, workspaceUri } = controller.state;
     const summary = mode === "chat"
       ? contextMemory?.chat
       : contextMemory?.agent.find((item) => item.workspaceUri === workspaceUri);
     inspector.setContext(summary, requestBusy || readOnly);
-    const storageBusy = generating || storageOperationPending;
-    const draftMode = sessionStorageDraft.mode;
-    storageChange.disabled =
-      storageBusy ||
-      !sessionStorageDraftNeedsApply(
-        sessionStorageDraft,
-        controller.state.sessionStorage,
-      );
-    storageChange.textContent =
-      !controller.state.sessionStorage.available &&
-      draftMode ===
-        (controller.state.sessionStorage.isDefault ? "default" : "custom") &&
-      (draftMode === "default" ||
-        sessionStorageDraft.customPath.trim() ===
-          controller.state.sessionStorage.path)
-        ? "Retry Storage"
-        : "Apply Storage Changes";
-    storageReset.disabled = storageBusy || draftMode === "default";
-    storageOpen.disabled =
-      storageBusy || !controller.state.sessionStorage.available;
-    storageBrowse.disabled = storageBusy || draftMode !== "custom";
-    storagePath.disabled = storageBusy || draftMode !== "custom";
-    storageModeDefault.disabled = storageBusy;
-    storageModeCustom.disabled = storageBusy;
-    storageOperationStatus.setAttribute(
-      "aria-busy",
-      String(storageOperationPending),
-    );
-    iterationsSetting.hidden = header.selectedMode !== "agent";
     sendButton.disabled = generating
       ? false
       : readOnly ||
@@ -382,69 +260,6 @@ export function mountChatView(controller: WebviewController) {
     }
   }
 
-  function renderSessionStorageDraft(): void {
-    storageModeDefault.checked = sessionStorageDraft.mode === "default";
-    storageModeCustom.checked = sessionStorageDraft.mode === "custom";
-    if (storagePath.value !== sessionStorageDraft.customPath) {
-      storagePath.value = sessionStorageDraft.customPath;
-    }
-    storageCustomFields.hidden = sessionStorageDraft.mode !== "custom";
-    updateControls();
-  }
-
-  function renderSessionStorage(info: SessionStorageInfo): void {
-    controller.state.sessionStorage = info;
-    sessionStorageDraft = synchronizeSessionStorageDraft(
-      sessionStorageDraft,
-      info,
-    );
-    storageCurrent.textContent = info.path;
-    storageCurrent.title = info.path;
-    storageAvailability.textContent = info.available
-      ? "Available"
-      : "Unavailable";
-    storageAvailability.classList.toggle(
-      "storage-availability--error",
-      !info.available,
-    );
-    storageStatus.textContent = info.available
-      ? info.isDefault
-        ? "Using VS Code global storage."
-        : "Using a custom local directory."
-      : info.error
-        ? `Storage unavailable: ${info.error}`
-        : "Storage is unavailable. Retry after the directory or partition is available.";
-    storageStatus.classList.toggle(
-      "session-storage__status--error",
-      !info.available,
-    );
-    renderSessionStorageDraft();
-  }
-
-  function renderStorageOperation(
-    operation: SessionStorageOperationState,
-    message?: string,
-    info?: SessionStorageInfo,
-  ): void {
-    storageOperationPending =
-      operation === "started" || operation === "progress";
-    storageOperationStatus.hidden = !message && operation !== "started";
-    storageOperationStatus.textContent =
-      message ?? (operation === "started" ? "Applying storage changes…" : "");
-    storageOperationStatus.className = "storage-operation-status";
-    if (operation === "failed") {
-      storageOperationStatus.classList.add("storage-operation-status--error");
-    } else if (operation === "succeeded") {
-      storageOperationStatus.classList.add("storage-operation-status--success");
-    }
-    if (operation === "succeeded" && info) {
-      sessionStorageDraft = createSessionStorageDraft(info);
-      renderSessionStorage(info);
-    } else {
-      renderSessionStorageDraft();
-    }
-  }
-
   function requestNewSession(): void {
     setAuxiliaryPanel("sessions", false);
     controller.send({ type: "newConversation" });
@@ -452,10 +267,7 @@ export function mountChatView(controller: WebviewController) {
 
   const auxiliaryPanels = {
     sessions,
-    settings: {
-      get open() { return settingsPanel.open; },
-      setOpen(open: boolean) { settingsPanel.open = open; },
-    },
+    settings,
     inspector,
   };
 
@@ -479,22 +291,6 @@ export function mountChatView(controller: WebviewController) {
     if (panel === "sessions") {
       controller.send({ type: "listSessions" });
     }
-  }
-
-  function selectSettingsTab(tab: "inference" | "storage"): void {
-    const inferenceSelected = tab === "inference";
-    settingsInferenceTab.setAttribute(
-      "aria-selected",
-      String(inferenceSelected),
-    );
-    settingsInferenceTab.tabIndex = inferenceSelected ? 0 : -1;
-    settingsInferencePanel.hidden = !inferenceSelected;
-    settingsStorageTab.setAttribute(
-      "aria-selected",
-      String(!inferenceSelected),
-    );
-    settingsStorageTab.tabIndex = inferenceSelected ? -1 : 0;
-    settingsStoragePanel.hidden = inferenceSelected;
   }
 
   function resizeMessageInput(): void {
@@ -1018,20 +814,8 @@ export function mountChatView(controller: WebviewController) {
       inspector.resetCompaction();
     }
     header.setCapabilities(controller.state.modelCapabilities);
-    renderSessionStorage(controller.state.sessionStorage);
-    contextLength.value = String(controller.state.numCtx);
-    temperatureInput.value =
-      controller.state.temperature === undefined
-        ? ""
-        : String(controller.state.temperature);
-    maxOutput.value =
-      controller.state.numPredict === undefined
-        ? ""
-        : String(controller.state.numPredict);
-    maxIterations.value = String(controller.state.maxIterations);
-    reasoningEffort.value = controller.state.reasoningEffort ?? "";
-    systemPrompt.value = controller.state.systemPrompt;
-    historyEnabled.checked = controller.state.historyEnabled;
+    settings.setStorage(controller.state.sessionStorage);
+    settings.setPreferences(controller.state);
     header.setMode(controller.state.mode);
     header.setModels(controller.state.models, controller.state.selectedModel);
 
@@ -1136,15 +920,15 @@ export function mountChatView(controller: WebviewController) {
     if (data.type === "stateSync" || data.type === "sessionLoaded") {
       renderStateSnapshot(data.state, previousState.currentSessionId);
     } else if (data.type === "sessionStorageInfo") {
-      renderSessionStorage(data.info);
+      controller.state.sessionStorage = data.info;
+      settings.setStorage(data.info);
     } else if (data.type === "sessionStoragePathSelected") {
-      sessionStorageDraft = updateSessionStoragePath(
-        sessionStorageDraft,
-        data.path,
-      );
-      renderSessionStorageDraft();
+      settings.setSelectedStoragePath(data.path);
     } else if (data.type === "sessionStorageOperation") {
-      renderStorageOperation(data.state, data.message, data.info);
+      if (data.state === "succeeded" && data.info) {
+        controller.state.sessionStorage = data.info;
+      }
+      settings.setStorageOperation(data.state, data.message, data.info);
     } else if (data.type === "sessions" || data.type === "sessionsUpdated") {
       if (data.type === "sessions" || data.query === "") {
         controller.state.sessions = data.sessions;
@@ -1316,27 +1100,6 @@ export function mountChatView(controller: WebviewController) {
     return crypto.randomUUID();
   }
 
-  function readNumber(
-    input: HTMLInputElement,
-    minimum: number,
-    maximum: number,
-    integer = false,
-  ): number | undefined {
-    if (!input.value.trim()) {
-      return undefined;
-    }
-    const value = Number(input.value);
-    if (
-      !Number.isFinite(value) ||
-      value < minimum ||
-      value > maximum ||
-      (integer && !Number.isInteger(value))
-    ) {
-      return undefined;
-    }
-    return value;
-  }
-
   function submitApproval(approvalId: string, approved: boolean): void {
     if (controller.state.activeApproval?.approvalId !== approvalId) {
       return;
@@ -1406,34 +1169,6 @@ export function mountChatView(controller: WebviewController) {
     saveState();
     updateControls();
   }
-
-  settingsInferenceTab.addEventListener("click", () =>
-    selectSettingsTab("inference"),
-  );
-  settingsStorageTab.addEventListener("click", () =>
-    selectSettingsTab("storage"),
-  );
-  for (const [tab, name] of [
-    [settingsInferenceTab, "inference"],
-    [settingsStorageTab, "storage"],
-  ] as const) {
-    tab.addEventListener("keydown", (event) => {
-      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {
-        return;
-      }
-      event.preventDefault();
-      const next = name === "inference" ? "storage" : "inference";
-      selectSettingsTab(next);
-      (next === "inference"
-        ? settingsInferenceTab
-        : settingsStorageTab
-      ).focus();
-    });
-  }
-
-  settingsClose.addEventListener("click", () =>
-    setAuxiliaryPanel("settings", false),
-  );
 
   sendButton.addEventListener("click", (event) => {
     if (!controller.state.activeRequestId) {
@@ -1545,94 +1280,6 @@ export function mountChatView(controller: WebviewController) {
     }
     event.preventDefault();
     void postDroppedFiles(files);
-  });
-
-  contextLength.addEventListener("change", () => {
-    const value = readNumber(contextLength, 256, 131072, true);
-    if (value !== undefined) {
-      controller.state.numCtx = value;
-      saveState();
-    } else {
-      contextLength.value = String(controller.state.numCtx);
-    }
-  });
-
-  temperatureInput.addEventListener("change", () => {
-    controller.state.temperature = readNumber(temperatureInput, 0, 2);
-    saveState();
-  });
-
-  maxOutput.addEventListener("change", () => {
-    controller.state.numPredict = readNumber(maxOutput, 1, 131072, true);
-    saveState();
-  });
-
-  maxIterations.addEventListener("change", () => {
-    controller.state.maxIterations =
-      readNumber(maxIterations, 1, 16, true) ?? 8;
-    maxIterations.value = String(controller.state.maxIterations);
-    saveState();
-  });
-
-  reasoningEffort.addEventListener("change", () => {
-    const value = reasoningEffort.value;
-    controller.state.reasoningEffort =
-      value === "low" || value === "medium" || value === "high"
-        ? value
-        : undefined;
-    saveState();
-  });
-
-  systemPrompt.addEventListener("input", () => {
-    controller.state.systemPrompt = systemPrompt.value;
-    saveState();
-  });
-
-  historyEnabled.addEventListener("change", () => {
-    controller.state.historyEnabled = historyEnabled.checked;
-    saveState();
-  });
-
-  storageModeDefault.addEventListener("change", () => {
-    sessionStorageDraft = updateSessionStorageMode(
-      sessionStorageDraft,
-      "default",
-    );
-    renderSessionStorageDraft();
-  });
-  storageModeCustom.addEventListener("change", () => {
-    sessionStorageDraft = updateSessionStorageMode(
-      sessionStorageDraft,
-      "custom",
-    );
-    renderSessionStorageDraft();
-  });
-  storagePath.addEventListener("input", () => {
-    sessionStorageDraft = updateSessionStoragePath(
-      sessionStorageDraft,
-      storagePath.value,
-    );
-    renderSessionStorageDraft();
-  });
-  storageBrowse.addEventListener("click", () => {
-    controller.send({ type: "browseSessionStorage" });
-  });
-  storageChange.addEventListener("click", () => {
-    controller.send({
-      type: "changeSessionStorage",
-      isDefault: sessionStorageDraft.mode === "default",
-      path: sessionStorageDraft.customPath,
-    });
-  });
-  storageOpen.addEventListener("click", () => {
-    controller.send({ type: "openSessionStorage" });
-  });
-  storageReset.addEventListener("click", () => {
-    sessionStorageDraft = updateSessionStorageMode(
-      sessionStorageDraft,
-      "default",
-    );
-    renderSessionStorageDraft();
   });
 
   chatForm.addEventListener("submit", (event) => {
@@ -1773,6 +1420,7 @@ export function mountChatView(controller: WebviewController) {
       header.dispose();
       inspector.dispose();
       sessions.dispose();
+      settings.dispose();
       approvalPanel.dispose();
     },
   };

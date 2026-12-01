@@ -1,4 +1,4 @@
-import type { SessionStorageInfo } from "./shared/types/session.types";
+import type { SessionStorageInfo } from "../../shared/types/session.types";
 
 export type SessionStorageMode = "default" | "custom";
 
