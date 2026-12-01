@@ -93,6 +93,7 @@
     }
   },
   "scripts": {
+    "update:local": "bun run package && code --install-extension ./local-ai-chat-view-0.1.0.vsix --force",
     "vscode:prepublish": "bun run build:production",
     "compile": "bun run check-types && bun run lint && node esbuild.js",
     "watch": "npm-run-all -p watch:*",
