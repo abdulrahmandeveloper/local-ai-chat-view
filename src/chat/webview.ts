@@ -1,3 +1,4 @@
+import { mountAttachmentPicker } from "./webview/components/AttachmentPicker";
 import { mountSettingsPanel } from "./webview/components/SettingsPanel";
 import { mountSessionPanel } from "./webview/components/SessionPanel";
 import { mountInspectorPanel } from "./webview/components/InspectorPanel";
@@ -34,19 +35,12 @@ import { DEFAULT_CHAT_PREFERENCES } from "./shared/constants/preferences.constan
 import type {
   ChatMode,
   ChatViewState,
-  MentionOption,
   ModelInfo,
 } from "./webview/types/webviewState.types";
 import { createIcon } from "./icons";
 import { renderMarkdown } from "./markdown";
 export function mountChatView(controller: WebviewController) {
   let attachmentPreviews = new Map<string, string>();
-  let mentionOptions: MentionOption[] = [];
-  let mentionQuery = "";
-  let mentionStart = -1;
-  let mentionSearchTimer: ReturnType<typeof setTimeout> | undefined;
-  let mentionSelectedIndex = 0;
-  let currentMentionOptions: MentionOption[] = [];
   let activeAssistantItem: HTMLLIElement | null = null;
   let latestUserItem: HTMLLIElement | null = null;
   let latestAssistantItem: HTMLLIElement | null = null;
@@ -105,15 +99,17 @@ export function mountChatView(controller: WebviewController) {
     requiredElement<HTMLElement>("approval-panel"),
     submitApproval,
   );
-  const attachmentMenu = requiredElement<HTMLDetailsElement>("attachment-menu");
   const pendingAttachmentsElement = requiredElement<HTMLDivElement>(
     "pending-attachments",
   );
-  const attachmentFeedback = requiredElement<HTMLDivElement>(
-    "attachment-feedback",
-  );
+  const attachmentPicker = mountAttachmentPicker(chatForm, messageInput, {
+    onRequest: (request) => controller.send(request),
+    onDraftChange: () => {
+      resizeMessageInput();
+      updateControls();
+    },
+  });
   const contextEstimate = requiredElement<HTMLSpanElement>("context-estimate");
-  const mentionMenu = requiredElement<HTMLDivElement>("mention-menu");
 
   settings.setPreferences(controller.state);
   header.setMode(controller.state.mode);
@@ -253,11 +249,7 @@ export function mountChatView(controller: WebviewController) {
     sendButton.classList.toggle("send-button--stop", generating);
     sendButton.title = sendLabel;
     sendButton.setAttribute("aria-label", sendLabel);
-    for (const button of chatForm.querySelectorAll<HTMLButtonElement>(
-      "[data-attachment-action]",
-    )) {
-      button.disabled = requestBusy || readOnly;
-    }
+    attachmentPicker.setDisabled(requestBusy || readOnly);
   }
 
   function requestNewSession(): void {
@@ -539,134 +531,6 @@ export function mountChatView(controller: WebviewController) {
     updateControls();
   }
 
-  function showAttachmentError(message: string): void {
-    attachmentFeedback.textContent = message;
-    attachmentFeedback.hidden = false;
-  }
-
-  function clearAttachmentError(): void {
-    attachmentFeedback.textContent = "";
-    attachmentFeedback.hidden = true;
-  }
-
-  function renderMentionSuggestions(): void {
-    const normalized = mentionQuery.toLowerCase();
-    const options: MentionOption[] = [];
-    if (!normalized || "editor".includes(normalized)) {
-      options.push({
-        label: "@editor",
-        description: "Attach active editor contents",
-        action: { type: "editor" },
-      });
-    }
-    if (!normalized || "selection".includes(normalized)) {
-      options.push({
-        label: "@selection",
-        description: "Attach selected editor text",
-        action: { type: "selection" },
-      });
-    }
-    options.push(
-      ...mentionOptions.filter(
-        (option) =>
-          option.label.toLowerCase().includes(normalized) ||
-          option.description.toLowerCase().includes(normalized),
-      ),
-    );
-    currentMentionOptions = options.slice(0, 10);
-    mentionSelectedIndex = Math.min(
-      mentionSelectedIndex,
-      currentMentionOptions.length - 1,
-    );
-    mentionMenu.replaceChildren();
-    for (const [index, option] of currentMentionOptions.entries()) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "mention-menu__option";
-      button.classList.toggle(
-        "mention-menu__option--active",
-        index === mentionSelectedIndex,
-      );
-      button.setAttribute("role", "option");
-      button.setAttribute(
-        "aria-selected",
-        String(index === mentionSelectedIndex),
-      );
-      const label = document.createElement("span");
-      label.className = "mention-menu__label";
-      label.textContent = option.label;
-      const description = document.createElement("span");
-      description.className = "mention-menu__description";
-      description.textContent = option.description;
-      button.append(label, description);
-      button.addEventListener("mousedown", (event) => event.preventDefault());
-      button.addEventListener("click", () => selectMention(index));
-      mentionMenu.append(button);
-    }
-    mentionMenu.hidden = currentMentionOptions.length === 0;
-  }
-
-  function updateMentionSearch(): void {
-    const cursor = messageInput.selectionStart;
-    const prefix = messageInput.value.slice(0, cursor);
-    const match = /(?:^|\s)@([^\s]*)$/.exec(prefix);
-    if (!match) {
-      mentionStart = -1;
-      mentionMenu.hidden = true;
-      return;
-    }
-    mentionStart = cursor - match[1].length - 1;
-    if (mentionQuery !== match[1]) {
-      mentionOptions = [];
-    }
-    mentionQuery = match[1];
-    mentionSelectedIndex = 0;
-    renderMentionSuggestions();
-    if (mentionSearchTimer) {
-      clearTimeout(mentionSearchTimer);
-    }
-    if (mentionQuery.length < 2) {
-      return;
-    }
-    const query = mentionQuery;
-    mentionSearchTimer = setTimeout(() => {
-      mentionSearchTimer = undefined;
-      controller.send({
-        type: "searchWorkspaceAttachments",
-        query,
-      });
-    }, 180);
-  }
-
-  function selectMention(index: number): void {
-    const option = currentMentionOptions[index];
-    if (!option || mentionStart < 0) {
-      return;
-    }
-    const cursor = messageInput.selectionStart;
-    messageInput.value =
-      messageInput.value.slice(0, mentionStart) +
-      messageInput.value.slice(cursor);
-    messageInput.setSelectionRange(mentionStart, mentionStart);
-    mentionMenu.hidden = true;
-    if (option.action.type === "workspace") {
-      controller.send({
-        type: "attachWorkspacePath",
-        candidate: option.action.candidate,
-      });
-    } else {
-      controller.send({
-        type:
-          option.action.type === "editor"
-            ? "attachActiveEditor"
-            : "attachSelection",
-      });
-    }
-    resizeMessageInput();
-    updateControls();
-    messageInput.focus();
-  }
-
   function updateContextEstimate(): boolean {
     const prompt = messageInput.value.trim();
     const promptBytes = new TextEncoder().encode(
@@ -939,11 +803,11 @@ export function mountChatView(controller: WebviewController) {
     } else if (data.type === "attachmentsUpdated") {
       if (data.sessionId === controller.state.currentSessionId) {
         controller.state.pendingAttachments = data.attachments;
-        clearAttachmentError();
+        attachmentPicker.clearError();
         renderPendingAttachments();
       }
     } else if (data.type === "attachmentError") {
-      showAttachmentError(data.message);
+      attachmentPicker.showError(data.message);
     } else if (data.type === "attachmentPreview") {
       attachmentPreviews.set(data.attachmentId, data.dataUri);
       for (const image of document.querySelectorAll<HTMLImageElement>(
@@ -955,15 +819,7 @@ export function mountChatView(controller: WebviewController) {
         }
       }
     } else if (data.type === "workspaceAttachmentSuggestions") {
-      if (data.query === mentionQuery && !mentionMenu.hidden) {
-        mentionOptions = data.candidates.map((candidate) => ({
-          label: candidate.path,
-          description:
-            candidate.kind === "folder" ? "Attach folder tree" : "Attach file",
-          action: { type: "workspace", candidate },
-        }));
-        renderMentionSuggestions();
-      }
+      attachmentPicker.setSuggestions(data.query, data.candidates);
     } else if (data.type === "modelCapabilities") {
       if (data.model === header.selectedModel) {
         controller.state.modelCapabilities = data.capabilities;
@@ -1117,29 +973,12 @@ export function mountChatView(controller: WebviewController) {
 
   messageInput.addEventListener("input", () => {
     resizeMessageInput();
-    updateMentionSearch();
+    attachmentPicker.updateMentionSearch();
     updateControls();
   });
   messageInput.addEventListener("keydown", (event) => {
-    if (!mentionMenu.hidden) {
-      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        event.preventDefault();
-        const direction = event.key === "ArrowDown" ? 1 : -1;
-        mentionSelectedIndex =
-          (mentionSelectedIndex + direction + currentMentionOptions.length) %
-          currentMentionOptions.length;
-        renderMentionSuggestions();
-        return;
-      }
-      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-        event.preventDefault();
-        selectMention(mentionSelectedIndex);
-        return;
-      }
-      if (event.key === "Escape") {
-        mentionMenu.hidden = true;
-        return;
-      }
+    if (attachmentPicker.handleKeydown(event)) {
+      return;
     }
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
@@ -1181,107 +1020,6 @@ export function mountChatView(controller: WebviewController) {
     });
   });
 
-  attachmentMenu.addEventListener("click", (event) => {
-    const target = event.target;
-    if (!(target instanceof Element)) {
-      return;
-    }
-    const button = target.closest<HTMLButtonElement>(
-      "[data-attachment-action]",
-    );
-    const action = button?.dataset.attachmentAction;
-    if (
-      action !== "attachFiles" &&
-      action !== "attachImages" &&
-      action !== "attachFolder" &&
-      action !== "attachActiveEditor" &&
-      action !== "attachSelection" &&
-      action !== "attachClipboardText"
-    ) {
-      return;
-    }
-    attachmentMenu.open = false;
-    clearAttachmentError();
-    controller.send({ type: action });
-  });
-
-  async function postDroppedFiles(files: FileList | File[]): Promise<void> {
-    const chosen = Array.from(files);
-    if (chosen.length === 0) {
-      return;
-    }
-    if (chosen.length > 4) {
-      showAttachmentError("Drop no more than four files at a time.");
-      return;
-    }
-    try {
-      const data = await Promise.all(
-        chosen.map(async (file) => {
-          if (file.size === 0 || file.size > 4 * 1024 * 1024) {
-            throw new Error(
-              `"${file.name}" is empty or exceeds the 4 MiB attachment limit.`,
-            );
-          }
-          const reader = new FileReader();
-          const base64 = await new Promise<string>((resolve, reject) => {
-            reader.onerror = () =>
-              reject(new Error(`Unable to read "${file.name}".`));
-            reader.onload = () => {
-              if (typeof reader.result !== "string") {
-                reject(new Error(`Unable to read "${file.name}".`));
-                return;
-              }
-              const comma = reader.result.indexOf(",");
-              resolve(comma < 0 ? "" : reader.result.slice(comma + 1));
-            };
-            reader.readAsDataURL(file);
-          });
-          return {
-            name: file.name,
-            mediaType: file.type || "application/octet-stream",
-            dataBase64: base64,
-          };
-        }),
-      );
-      clearAttachmentError();
-      controller.send({
-        type: "attachDroppedFiles",
-        files: data,
-      });
-    } catch (error) {
-      showAttachmentError(
-        error instanceof Error
-          ? error.message
-          : "Unable to read dropped files.",
-      );
-    }
-  }
-
-  messageInput.addEventListener("paste", (event) => {
-    const files = Array.from(event.clipboardData?.files ?? []).filter((file) =>
-      file.type.startsWith("image/"),
-    );
-    if (files.length === 0) {
-      return;
-    }
-    event.preventDefault();
-    void postDroppedFiles(files);
-  });
-
-  chatForm.addEventListener("dragover", (event) => {
-    if (event.dataTransfer?.files.length) {
-      event.preventDefault();
-    }
-  });
-  chatForm.addEventListener("drop", (event) => {
-    const files = event.dataTransfer?.files;
-    if (!files?.length) {
-      return;
-    }
-    event.preventDefault();
-    void postDroppedFiles(files);
-  });
-
   chatForm.addEventListener("submit", (event) => {
     event.preventDefault();
     if (controller.state.activeRequestId) {
@@ -1310,6 +1048,7 @@ export function mountChatView(controller: WebviewController) {
     controller.beginRequest(requestId, header.selectedMode);
     activeAssistantItem = null;
     messageInput.value = "";
+    attachmentPicker.dismissSuggestions();
     resizeMessageInput();
     setStatus("generating");
     saveState();
@@ -1421,6 +1160,7 @@ export function mountChatView(controller: WebviewController) {
       inspector.dispose();
       sessions.dispose();
       settings.dispose();
+      attachmentPicker.dispose();
       approvalPanel.dispose();
     },
   };
