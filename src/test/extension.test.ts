@@ -20,18 +20,14 @@ import {
   AttachmentService,
   serializeAttachmentContext,
 } from "../attachments/AttachmentService";
-import {
-  AttachmentStore,
-  MAX_ATTACHMENT_BYTES,
-} from "../attachments/AttachmentStore";
+import { AttachmentStore } from "../attachments/AttachmentStore";
+import { MAX_ATTACHMENT_BYTES } from "../attachments/constants/limits.constants";
 import { ModelCapabilityService } from "../attachments/ModelCapabilityService";
-import {
-  AgentPayload,
-  AttachmentReference,
-  ChatPayload,
-  PersistedSession,
-  ToolCall,
-} from "../chat/types";
+import type { ToolCall } from "../agent/types/agent.types";
+import type { AttachmentReference } from "../attachments/types/attachment.types";
+import type { AgentPayload } from "../chat/shared/protocol/types/request.types";
+import type { PersistedSession } from "../chat/shared/types/session.types";
+import type { ChatPayload } from "../integrations/ollama/types/payload.types";
 import { ChatViewProvider } from "../chat/ChatViewProvider";
 import { SessionStore } from "../chat/SessionStore";
 import {
