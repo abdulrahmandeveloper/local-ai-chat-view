@@ -1,4 +1,4 @@
-import { ModelCapabilities } from "../chat/types";
+import type { ModelCapabilities } from "./types/attachment.types";
 import { OllamaModel, OllamaService } from "../service/ollama-service";
 
 interface CachedCapability {

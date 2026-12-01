@@ -1,13 +1,14 @@
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { basename, parse, relative, resolve, sep } from "node:path";
 import * as vscode from "vscode";
-import {
+import type {
   AttachmentKind,
   AttachmentReference,
   WorkspaceAttachmentCandidate,
-} from "../chat/types";
+} from "./types/attachment.types";
 import { isSensitiveWorkspacePath, WorkspaceService } from "../services/WorkspaceService";
-import { MAX_ATTACHMENT_BYTES, AttachmentStore } from "./AttachmentStore";
+import { AttachmentStore } from "./AttachmentStore";
+import { MAX_ATTACHMENT_BYTES } from "./constants/limits.constants";
 
 const MAX_IMAGE_PIXELS = 40_000_000;
 const MAX_PENDING_ATTACHMENTS = 12;

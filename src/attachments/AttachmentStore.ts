@@ -10,15 +10,15 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { AttachmentKind, AttachmentReference } from "../chat/types";
+import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_SESSION_ATTACHMENT_BYTES,
+  MAX_SESSION_ATTACHMENT_COUNT,
+} from "./constants/limits.constants";
+import type { AttachmentKind, AttachmentReference } from "./types/attachment.types";
 
 const sessionIdPattern = /^[a-f0-9]{32}$/;
 const attachmentIdPattern = /^[a-f0-9]{32}$/;
-export const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
-export const MAX_SESSION_ATTACHMENT_BYTES = 64 * 1024 * 1024;
-export const MAX_SESSION_ATTACHMENT_COUNT = 100;
-export const MAX_REQUEST_ATTACHMENT_BYTES = 16 * 1024 * 1024;
-export const MAX_IMAGES_PER_REQUEST = 4;
 const MAX_ATTACHMENT_NAME_LENGTH = 256;
 const MAX_ATTACHMENT_METADATA_BYTES = 16 * 1024;
 
