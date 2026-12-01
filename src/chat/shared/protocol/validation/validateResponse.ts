@@ -43,6 +43,15 @@ export function isExtensionResponse(value: unknown): value is ExtensionResponse 
         (value.message === undefined || typeof value.message === "string") &&
         (value.info === undefined || isSessionStorageInfo(value.info))
       );
+    case "contextCompaction":
+      return (
+        (value.state === "started" ||
+          value.state === "progress" ||
+          value.state === "succeeded" ||
+          value.state === "failed" ||
+          value.state === "cancelled") &&
+        typeof value.message === "string"
+      );
     case "inspectorUpdate":
       return (
         typeof value.requestId === "string" &&
@@ -198,6 +207,26 @@ function isInspectorSnapshot(value: unknown): value is InspectorSnapshot {
   );
 }
 
+function isContextSummary(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.text === "string" &&
+    typeof value.summarizedMessageCount === "number" &&
+    typeof value.updatedAt === "number" &&
+    (value.workspaceUri === undefined || typeof value.workspaceUri === "string")
+  );
+}
+
+function isContextMemory(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    value.schemaVersion === 1 &&
+    (value.chat === undefined || isContextSummary(value.chat)) &&
+    Array.isArray(value.agent) &&
+    value.agent.every(isContextSummary)
+  );
+}
+
 function isWebviewStateSnapshot(value: unknown): value is WebviewStateSnapshot {
   return (
     isRecord(value) &&
@@ -206,6 +235,8 @@ function isWebviewStateSnapshot(value: unknown): value is WebviewStateSnapshot {
     Array.isArray(value.sessions) &&
     value.sessions.every(isSessionSummary) &&
     typeof value.currentSessionId === "string" &&
+    (value.workspaceUri === undefined || typeof value.workspaceUri === "string") &&
+    (value.contextMemory === undefined || isContextMemory(value.contextMemory)) &&
     isSessionStorageInfo(value.sessionStorage) &&
     typeof value.sessionReadOnly === "boolean" &&
     isSessionExecutionStatus(value.executionStatus) &&

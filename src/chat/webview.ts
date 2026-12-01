@@ -1,3 +1,5 @@
+import { mountInspectorPanel } from "./webview/components/InspectorPanel";
+import { formatBytes } from "./webview/utilities/formatMetrics";
 import {
   mountChatHeader,
   type HeaderPanel,
@@ -21,9 +23,7 @@ import type {
   ChatStatus,
   WebviewStateSnapshot,
 } from "./shared/protocol/types/snapshot.types";
-import type { ContextMemory } from "./shared/types/context.types";
 import type {
-  InferenceMetrics,
   InspectorSnapshot,
 } from "./shared/types/inspector.types";
 import type { ConversationMessage } from "./shared/types/message.types";
@@ -64,8 +64,6 @@ export function mountChatView(controller: WebviewController) {
   let latestUserItem: HTMLLIElement | null = null;
   let latestAssistantItem: HTMLLIElement | null = null;
   let latestAssistantCopyButton: HTMLButtonElement | null = null;
-  let currentContextMemory: ContextMemory | undefined;
-  let contextCompactionRunning = false;
   let streamRenderFrame: number | null = null;
   let sessionStorageDraft: SessionStorageDraft = createSessionStorageDraft(
     controller.state.sessionStorage,
@@ -104,7 +102,11 @@ export function mountChatView(controller: WebviewController) {
     "session-rename-input",
   );
   const settingsPanel = requiredElement<HTMLDetailsElement>("settings-panel");
-  const inspectorPanel = requiredElement<HTMLDetailsElement>("inspector");
+  const inspector = mountInspectorPanel(requiredElement<HTMLDetailsElement>("inspector"), {
+    onClose: () => setAuxiliaryPanel("inspector", false),
+    onCompact: () => controller.send({ type: "compactContext" }),
+    onClearSummary: () => controller.send({ type: "clearContextSummary" }),
+  });
   const settingsClose = requiredElement<HTMLButtonElement>("settings-close");
   const settingsInferenceTab = requiredElement<HTMLButtonElement>(
     "settings-tab-inference",
@@ -115,7 +117,6 @@ export function mountChatView(controller: WebviewController) {
   const settingsInferencePanel =
     requiredElement<HTMLElement>("settings-inference");
   const settingsStoragePanel = requiredElement<HTMLElement>("settings-storage");
-  const inspectorClose = requiredElement<HTMLButtonElement>("inspector-close");
   const executionStatus = requiredElement<HTMLLIElement>("execution-status");
   const executionState = requiredElement<HTMLSpanElement>("execution-state");
   const agentStatus = requiredElement<HTMLSpanElement>("agent-status");
@@ -162,27 +163,6 @@ export function mountChatView(controller: WebviewController) {
   const storageReset = requiredElement<HTMLButtonElement>("storage-reset");
   const storageOperationStatus = requiredElement<HTMLDivElement>(
     "storage-operation-status",
-  );
-  const inspectorContent = requiredElement<HTMLPreElement>("inspector-content");
-  const inspectorMetrics = requiredElement<HTMLPreElement>("inspector-metrics");
-  const inspectorTimeline =
-    requiredElement<HTMLPreElement>("inspector-timeline");
-  const contextAllocation =
-    requiredElement<HTMLPreElement>("context-allocation");
-  const contextMemoryStatus = requiredElement<HTMLParagraphElement>(
-    "context-memory-status",
-  );
-  const contextSummaryDetails = requiredElement<HTMLDetailsElement>(
-    "context-summary-details",
-  );
-  const contextSummaryText = requiredElement<HTMLPreElement>(
-    "context-summary-text",
-  );
-  const compactContextButton = requiredElement<HTMLButtonElement>(
-    "compact-context-button",
-  );
-  const clearContextSummaryButton = requiredElement<HTMLButtonElement>(
-    "clear-context-summary-button",
   );
   const approvalPanel = mountApprovalPanel(
     requiredElement<HTMLElement>("approval-panel"),
@@ -292,20 +272,6 @@ export function mountChatView(controller: WebviewController) {
     updateControls();
   }
 
-  function hasCurrentContextSummary(): boolean {
-    if (!currentContextMemory) {
-      return false;
-    }
-
-    if (controller.state.mode === "chat") {
-      return Boolean(currentContextMemory.chat?.text?.trim());
-    }
-
-    return currentContextMemory.agent.some((summary) =>
-      Boolean(summary.text?.trim()),
-    );
-  }
-
   function updateControls(): void {
     const generating = controller.state.activeRequestId !== null;
     const requestBusy = generating || controller.state.status === "generating";
@@ -350,13 +316,11 @@ export function mountChatView(controller: WebviewController) {
     reasoningEffort.disabled = requestBusy || readOnly;
     systemPrompt.disabled = requestBusy || readOnly;
     historyEnabled.disabled = requestBusy || readOnly;
-    compactContextButton.disabled =
-      requestBusy || contextCompactionRunning || readOnly;
-    clearContextSummaryButton.disabled =
-      requestBusy ||
-      contextCompactionRunning ||
-      readOnly ||
-      !hasCurrentContextSummary();
+    const { contextMemory, mode, workspaceUri } = controller.state;
+    const summary = mode === "chat"
+      ? contextMemory?.chat
+      : contextMemory?.agent.find((item) => item.workspaceUri === workspaceUri);
+    inspector.setContext(summary, requestBusy || readOnly);
     const storageBusy = generating || storageOperationPending;
     const draftMode = sessionStorageDraft.mode;
     storageChange.disabled =
@@ -673,16 +637,19 @@ export function mountChatView(controller: WebviewController) {
   const auxiliaryPanels = {
     sessions: sessionsPanel,
     settings: settingsPanel,
-    inspector: inspectorPanel,
   };
 
   function setAuxiliaryPanel(panel: HeaderPanel, open: boolean): void {
-    auxiliaryPanels[panel].open = open;
+    if (panel === "inspector") {
+      inspector.setOpen(open);
+    } else {
+      auxiliaryPanels[panel].open = open;
+    }
     header.setPanelExpanded(panel, open);
   }
 
   function toggleAuxiliaryPanel(panel: HeaderPanel): void {
-    const open = !auxiliaryPanels[panel].open;
+    const open = !(panel === "inspector" ? inspector.open : auxiliaryPanels[panel].open);
     setAuxiliaryPanel(panel, open);
     if (!open) {
       return;
@@ -1164,26 +1131,6 @@ export function mountChatView(controller: WebviewController) {
     }
   }
 
-  function formatBytes(bytes: number | undefined): string {
-    if (bytes === undefined || !Number.isFinite(bytes)) {
-      return "Unavailable";
-    }
-    const units = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let value = bytes;
-    let unit = 0;
-    while (value >= 1024 && unit < units.length - 1) {
-      value /= 1024;
-      unit += 1;
-    }
-    return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
-  }
-
-  function formatDuration(milliseconds: number | undefined): string {
-    return milliseconds === undefined || !Number.isFinite(milliseconds)
-      ? "Unavailable"
-      : `${milliseconds.toFixed(1)} ms`;
-  }
-
   function updateExecutionState(phase: InspectorSnapshot["phase"]): void {
     const labels: Record<InspectorSnapshot["phase"], string> = {
       idle: "Idle",
@@ -1245,74 +1192,6 @@ export function mountChatView(controller: WebviewController) {
     actions?.append(latestAssistantCopyButton);
   }
 
-  function renderInspector(inspector: InspectorSnapshot): void {
-    const { events } = inspector;
-    if (inspector.request) {
-      inspectorContent.textContent = JSON.stringify(inspector.request, null, 2);
-    }
-    const metrics = inspector.metrics;
-    if (metrics) {
-      const estimatedIsFinal =
-        inspector.phase === "completed" ||
-        inspector.phase === "cancelled" ||
-        inspector.phase === "failed";
-      const tokenLabel = metrics.generatedTokensEstimated
-        ? estimatedIsFinal
-          ? "Generated tokens (estimated; final stats unavailable)"
-          : "Generated tokens (estimated live)"
-        : "Generated tokens (final)";
-      const speedLabel = metrics.generatedTokensEstimated
-        ? estimatedIsFinal
-          ? "Generation speed (estimated; final stats unavailable)"
-          : "Generation speed (estimated live)"
-        : "Generation speed (final)";
-      const rows = [
-        `State: ${inspector.phase}`,
-        `Selected model: ${metrics.model || "Unavailable"}`,
-        `Model size: ${formatBytes(metrics.modelSizeBytes)}`,
-        `Loaded model size: ${formatBytes(metrics.loadedModelSizeBytes)}`,
-        `CPU/GPU placement: ${metrics.modelPlacement ?? "Unavailable"}`,
-        `Allocated context length: ${metrics.contextLength || "Unavailable"}`,
-        `Elapsed request duration: ${formatDuration(metrics.elapsedMs)}`,
-        `Ollama total inference duration: ${formatDuration(metrics.totalInferenceMs)}`,
-        `${tokenLabel}: ${metrics.generatedTokens ?? "Unavailable"}`,
-        `${speedLabel}: ${
-          metrics.generationTokensPerSecond === undefined
-            ? "Unavailable"
-            : `${metrics.generationTokensPerSecond.toFixed(2)} tokens/s`
-        }`,
-        `Prompt evaluation duration: ${formatDuration(metrics.promptEvaluationMs)}`,
-        `Prompt evaluation speed: ${
-          metrics.promptTokensPerSecond === undefined
-            ? "Unavailable"
-            : `${metrics.promptTokensPerSecond.toFixed(2)} tokens/s`
-        }`,
-        `Model loading duration: ${formatDuration(metrics.modelLoadMs)}`,
-        `Agent iterations: ${metrics.iterations}`,
-        `Executed tools: ${metrics.executedTools}`,
-        `Context utilization: ${
-          metrics.contextUtilization === undefined
-            ? "Unavailable"
-            : `${(metrics.contextUtilization * 100).toFixed(1)}% (based on prompt token count)`
-        }`,
-      ];
-      inspectorMetrics.textContent = rows.join("\n");
-    }
-    inspectorTimeline.textContent =
-      events.length > 0
-        ? events
-            .map(
-              (item) =>
-                `${item.timestamp}${item.iteration === undefined ? "" : ` · iteration ${item.iteration}`} · ${item.type}: ${item.summary}` +
-                (item.details === undefined
-                  ? ""
-                  : `\n${JSON.stringify(item.details, null, 2)}`),
-            )
-            .join("\n\n")
-        : "No execution events yet.";
-    updateExecutionState(inspector.phase);
-  }
-
   function renderStateSnapshot(
     snapshot: WebviewStateSnapshot,
     previousSessionId: string,
@@ -1320,6 +1199,7 @@ export function mountChatView(controller: WebviewController) {
     cancelStreamRender();
     if (previousSessionId !== snapshot.currentSessionId) {
       attachmentPreviews.clear();
+      inspector.resetCompaction();
     }
     header.setCapabilities(controller.state.modelCapabilities);
     renderSessionStorage(controller.state.sessionStorage);
@@ -1391,29 +1271,22 @@ export function mountChatView(controller: WebviewController) {
     }
     if (controller.state.activeInspector) {
       if (!execution) {
-        inspectorContent.textContent =
-          "The exact request payload was not persisted.";
+        inspector.showRestoredRequest();
       }
-      renderInspector(controller.state.activeInspector);
+      inspector.update(controller.state.activeInspector);
+      updateExecutionState(controller.state.activeInspector.phase);
     } else if (
       snapshot.executionStatus === "running" ||
       snapshot.executionStatus === "awaiting-approval"
     ) {
-      inspectorContent.textContent =
-        "The previous execution was active in another window.";
-      inspectorMetrics.textContent =
-        "Metrics unavailable until this session becomes writable.";
-      inspectorTimeline.textContent =
-        "Execution is active in another VS Code window.";
+      inspector.showEmpty(true);
       updateExecutionState(
         snapshot.executionStatus === "awaiting-approval"
           ? "awaiting-approval"
           : "processing-request",
       );
     } else {
-      inspectorContent.textContent = "No request submitted yet.";
-      inspectorMetrics.textContent = "No request metrics yet.";
-      inspectorTimeline.textContent = "No execution events yet.";
+      inspector.showEmpty(false);
       updateExecutionState(
         snapshot.executionStatus === "interrupted"
           ? "interrupted"
@@ -1504,8 +1377,11 @@ export function mountChatView(controller: WebviewController) {
         data.requestId === controller.state.activeInspectorRequestId &&
         controller.state.activeInspector
       ) {
-        renderInspector(controller.state.activeInspector);
+        inspector.update(controller.state.activeInspector);
+        updateExecutionState(controller.state.activeInspector.phase);
       }
+    } else if (data.type === "contextCompaction") {
+      inspector.setCompaction(data.state, data.message);
     } else if (data.type === "status") {
       setStatus(data.status, data.message);
     } else if (data.type === "models") {
@@ -1606,7 +1482,7 @@ export function mountChatView(controller: WebviewController) {
         return;
       }
       controller.state.activeInspectorRequestId = data.requestId;
-      inspectorContent.textContent = JSON.stringify(data.request, null, 2);
+      inspector.showRequest(data.request);
     }
     updateControls();
   }
@@ -1779,9 +1655,6 @@ export function mountChatView(controller: WebviewController) {
   );
   settingsClose.addEventListener("click", () =>
     setAuxiliaryPanel("settings", false),
-  );
-  inspectorClose.addEventListener("click", () =>
-    setAuxiliaryPanel("inspector", false),
   );
 
   sendButton.addEventListener("click", (event) => {
@@ -2122,6 +1995,7 @@ export function mountChatView(controller: WebviewController) {
     handleResponse,
     dispose(): void {
       header.dispose();
+      inspector.dispose();
       approvalPanel.dispose();
     },
   };
