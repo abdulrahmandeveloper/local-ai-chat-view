@@ -146,6 +146,15 @@ suite("Transcript", () => {
       assert.equal(reasoning.querySelector("pre")?.textContent, "Restored");
       assert.equal(list.children.filter((item) => item.className.startsWith("message ")).length, 2);
       assert.equal(list.scrollTop, 100);
+
+      transcript.finishStream();
+      transcript.restore([
+        ...history,
+        { role: "assistant", id: "persisted-answer", content: "", thinking: "Restored" },
+      ], [], { ...snapshot, active: false, phase: "completed" }, false);
+      const completedReasoning = list.querySelector(".message__reasoning");
+      assert.equal(completedReasoning?.open, true);
+      assert.equal(list.children.filter((item) => item.className === "message message--assistant").length, 1);
     } finally {
       transcript.dispose();
       for (const key of ["document", "Node", "requestAnimationFrame", "cancelAnimationFrame"] as const) {
