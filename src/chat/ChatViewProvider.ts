@@ -1,3 +1,4 @@
+import { ApprovalManager } from "./host/approvals/ApprovalManager";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
@@ -40,7 +41,6 @@ import type {
   ActiveRequest,
   ChatSession,
   ContextCompactionCandidate,
-  PendingApproval,
 } from "./host/types/execution.types";
 import { DEFAULT_CHAT_PREFERENCES } from "./shared/constants/preferences.constants";
 import type { AgentMessage, PendingToolApproval } from "../agent/types/agent.types";
@@ -99,7 +99,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.ollamaService,
   );
   private readonly activeRequests = new Map<string, ActiveRequest>();
-  private readonly pendingApprovals = new Map<string, PendingApproval>();
+  private readonly approvals = new ApprovalManager();
   private readonly acceptedRequestIds = new Set<string>();
   private currentView?: vscode.WebviewView;
   private agentWorkspace?: vscode.WorkspaceFolder;
@@ -385,7 +385,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     isDefault: boolean,
     requestedPath: string,
   ): Promise<{ applied: boolean; warning?: string }> {
-    if (this.activeRequests.size > 0 || this.pendingApprovals.size > 0) {
+    if (this.activeRequests.size > 0 || this.approvals.current !== undefined) {
       throw new Error(
         "Finish or stop active inference and resolve pending approvals before changing session storage.",
       );
@@ -2165,12 +2165,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
     }
     this.activeRequests.delete(requestId);
-    for (const [approvalId, approval] of this.pendingApprovals) {
-      if (approval.requestId === requestId) {
-        approval.resolve(false);
-        this.removeApproval(approvalId, approval);
-      }
-    }
+    this.approvals.cancelRequest(requestId);
     if (this.activeRequests.size === 0 && this.pollingTimer) {
       clearInterval(this.pollingTimer);
       this.pollingTimer = undefined;
@@ -2207,9 +2202,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     signal: AbortSignal,
     details: ToolApprovalRequest,
   ): Promise<boolean> {
-    if (signal.aborted) {
-      return Promise.resolve(false);
-    }
     const active = this.activeRequests.get(requestId);
     if (!active) {
       return Promise.resolve(false);
@@ -2218,6 +2210,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       ...details,
       requestId,
     };
+    const decision = this.approvals.register(approval, signal);
+    if (!decision) {
+      return Promise.resolve(false);
+    }
     active.phase = "awaiting-approval";
     this.addEvent(
       active,
@@ -2228,21 +2224,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     );
     this.scheduleInspectorUpdate(requestId, active);
     this.scheduleSessionSave();
-    return new Promise<boolean>((resolve) => {
-      const abortHandler = () => {
-        this.removeApproval(details.approvalId);
-        resolve(false);
-      };
-      const pending: PendingApproval = {
-        requestId,
-        approval,
-        resolve,
-        abortHandler,
-      };
-      this.pendingApprovals.set(details.approvalId, pending);
-      signal.addEventListener("abort", abortHandler, { once: true });
-      void this.postToCurrent({ type: "toolApproval", approval });
-    });
+    void this.postToCurrent({ type: "toolApproval", approval });
+    return decision;
   }
 
   private resolveApproval(
@@ -2250,8 +2233,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     approved: boolean,
     view: vscode.WebviewView,
   ): void {
-    const pending = this.pendingApprovals.get(approvalId);
-    if (!pending || this.currentView !== view) {
+    if (this.currentView !== view) {
+      return;
+    }
+    const pending = this.approvals.resolve(approvalId, approved);
+    if (!pending) {
       return;
     }
     const active = this.activeRequests.get(pending.requestId);
@@ -2268,23 +2254,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.scheduleInspectorUpdate(pending.requestId, active);
       this.scheduleSessionSave();
     }
-    pending.resolve(approved);
-    this.removeApproval(approvalId, pending);
-  }
-
-  private removeApproval(
-    approvalId: string,
-    pending = this.pendingApprovals.get(approvalId),
-  ): void {
-    if (!pending) {
-      return;
-    }
-    const active = this.activeRequests.get(pending.requestId);
-    active?.controller.signal.removeEventListener(
-      "abort",
-      pending.abortHandler,
-    );
-    this.pendingApprovals.delete(approvalId);
   }
 
   private async terminateExecution(
@@ -3321,7 +3290,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (
       this.preferences.autoCompactContext === false ||
       this.contextCompactionInProgress ||
-      this.pendingApprovals.size > 0 ||
+      this.approvals.current !== undefined ||
       active.controller.signal.aborted
     ) {
       return;
@@ -3399,7 +3368,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async compactCurrentContext(view: vscode.WebviewView): Promise<void> {
-    if (this.activeRequests.size > 0 || this.pendingApprovals.size > 0) {
+    if (this.activeRequests.size > 0 || this.approvals.current !== undefined) {
       await this.post(view, {
         type: "contextCompaction",
         state: "failed",
@@ -3609,7 +3578,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async clearContextSummary(view: vscode.WebviewView): Promise<void> {
-    if (this.activeRequests.size > 0 || this.pendingApprovals.size > 0) {
+    if (this.activeRequests.size > 0 || this.approvals.current !== undefined) {
       await this.post(view, {
         type: "contextCompaction",
         state: "failed",
@@ -4112,12 +4081,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       ...(this.currentSession.contextMemory
         ? { contextMemory: this.currentSession.contextMemory }
         : {}),
-      ...(this.pendingApprovals.size > 0
-        ? {
-            pendingApproval: this.pendingApprovals.values().next().value
-              ?.approval,
-          }
-        : {}),
+      ...(this.approvals.current ? { pendingApproval: this.approvals.current } : {}),
     };
   }
 

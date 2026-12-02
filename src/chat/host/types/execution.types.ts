@@ -1,4 +1,4 @@
-import type { AgentMessage, PendingToolApproval } from "../../../agent/types/agent.types";
+import type { AgentMessage } from "../../../agent/types/agent.types";
 import type { OllamaInferenceStats, OllamaRunningModel } from "../../../service/ollama-service";
 import type { ContextSummary } from "../../shared/types/context.types";
 import type { ExecutionPhase } from "../../shared/types/execution.types";
@@ -30,13 +30,6 @@ export interface ActiveRequest {
   loadedModel?: OllamaRunningModel;
   inspectorPostTimer?: ReturnType<typeof setTimeout>;
   pollErrorReported?: boolean;
-}
-
-export interface PendingApproval {
-  requestId: string;
-  approval: PendingToolApproval;
-  resolve: (approved: boolean) => void;
-  abortHandler: () => void;
 }
 
 export interface ContextCompactionCandidate {
