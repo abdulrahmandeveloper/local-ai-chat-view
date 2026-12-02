@@ -28,7 +28,7 @@ import type { AttachmentReference } from "../attachments/types/attachment.types"
 import type { AgentPayload } from "../chat/shared/protocol/types/request.types";
 import type { PersistedSession } from "../chat/shared/types/session.types";
 import type { ChatPayload } from "../integrations/ollama/types/payload.types";
-import { ChatViewProvider } from "../chat/ChatViewProvider";
+import { ChatViewProvider } from "../chat/host/ChatViewProvider";
 import { SessionStore } from "../chat/host/sessions/SessionStore";
 import {
   canonicalizeExistingStorageDirectory,
@@ -41,8 +41,8 @@ import {
   updateSessionStorageMode,
   updateSessionStoragePath,
 } from "../chat/webview/state/sessionStorageDraft";
-import { OllamaService } from "../service/ollama-service";
-import { WorkspaceService } from "../services/WorkspaceService";
+import { OllamaService } from "../integrations/ollama/OllamaService";
+import { WorkspaceService } from "../workspace/WorkspaceService";
 
 async function createTemporaryWorkspace(): Promise<{
   root: string;
