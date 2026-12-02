@@ -1,3 +1,4 @@
+import { SessionPersistence } from "./host/sessions/SessionPersistence";
 import { SessionLifecycle } from "./host/sessions/SessionLifecycle";
 import { withMessageMetadata } from "./host/utilities/withMessageMetadata";
 import { ApprovalManager } from "./host/approvals/ApprovalManager";
@@ -109,8 +110,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private readonly sessionLifecycle: SessionLifecycle<vscode.WebviewView>;
   private readonly requestsDrainedWaiters = new Set<() => void>();
   private pollingTimer?: ReturnType<typeof setInterval>;
-  private sessionSaveTimer?: ReturnType<typeof setTimeout>;
-  private sessionSavePromise: Promise<void> = Promise.resolve();
+  private readonly sessionPersistence: SessionPersistence;
   private pollController?: AbortController;
   private modelRefreshController?: AbortController;
   private deactivation?: Promise<void>;
@@ -141,12 +141,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       isDefault: true,
       available: false,
     };
+    this.sessionPersistence = new SessionPersistence({
+      getCurrent: () => this.sessionLifecycle.current,
+      getStore: () => this.sessionStore,
+      onSaved: (session) => this.sessionLifecycle.recordSavedSession(session),
+      onScheduledError: (error) => {
+        console.error("Unable to persist the current session.", error);
+        const active = this.sessionLifecycle.current.latestExecution;
+        if (active && this.activeRequests.has(active.requestId)) {
+          active.controller.abort();
+        }
+        void this.postToCurrent({
+          type: "status",
+          status: "error",
+          message: `Session save failed: ${this.errorMessage(error)}`,
+        });
+      },
+    });
     this.sessionLifecycle = new SessionLifecycle({
       getSessionStore: () => this.sessionStore,
       hasActiveRequests: () => this.activeRequests.size > 0,
       resetAgentWorkspace: () => { this.agentWorkspace = undefined; },
-      flushSessionSave: () => this.flushSessionSave(),
-      persistCurrentSession: () => this.persistCurrentSession(),
+      persistence: this.sessionPersistence,
       ensureWritableSession: (view) => this.ensureWritableSession(view),
       post: (view, message) => this.post(view, message),
       postState: (view) => this.postState(view),
@@ -369,7 +385,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       );
     }
     if (this.storageReady) {
-      await this.flushSessionSave();
+      await this.sessionPersistence.flush();
     }
 
     const requestedStoragePath = isDefault ? "" : requestedPath.trim();
@@ -458,9 +474,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const previousStorageInfo = this.storageInfo;
     const previousStorageReady = this.storageReady;
     const previousConfiguredPath = this.storageConfiguredPath;
-    const previousLease = this.sessionLifecycle.lease;
+    const previousLease = this.sessionPersistence.lease;
     await previousStore.releaseSessionLock(previousLease);
-    this.sessionLifecycle.lease = undefined;
+    this.sessionPersistence.lease = undefined;
 
     let settingCommitted = false;
     let destinationIndex:
@@ -519,10 +535,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.storageReady = previousStorageReady;
         this.storageConfiguredPath = previousConfiguredPath;
         if (previousStorageReady && previousLease) {
-          this.sessionLifecycle.lease = await previousStore.acquireSessionLock(
+          this.sessionPersistence.lease = await previousStore.acquireSessionLock(
             this.sessionLifecycle.current.id,
           );
-          if (!this.sessionLifecycle.lease) {
+          if (!this.sessionPersistence.lease) {
             this.sessionLifecycle.current.readOnly = true;
           }
         }
@@ -638,10 +654,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private async applyGlobalStoragePath(configuredPath: string): Promise<void> {
     await this.waitForActiveRequests();
     if (this.storageReady) {
-      await this.flushSessionSave();
+      await this.sessionPersistence.flush();
     }
-    await this.sessionStore.releaseSessionLock(this.sessionLifecycle.lease);
-    this.sessionLifecycle.lease = undefined;
+    await this.sessionStore.releaseSessionLock(this.sessionPersistence.lease);
+    this.sessionPersistence.lease = undefined;
 
     try {
       const location = resolveSessionStorageLocation(
@@ -926,11 +942,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         );
         return;
       }
-      await this.flushSessionSave();
+      await this.sessionPersistence.flush();
       if (this.currentView !== webviewView) {
         return;
       }
-      if (this.sessionLifecycle.hasCurrentConversation()) {
+      if (this.sessionPersistence.hasContent()) {
         await this.sessionLifecycle.startNewSession();
       }
       await this.postState(webviewView);
@@ -1290,7 +1306,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         added = true;
       }
       if (added) {
-        await this.persistCurrentSession();
+        await this.sessionPersistence.save();
         committed = true;
         if (view) {
           await this.post(view, {
@@ -1309,7 +1325,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       let reportedError: unknown = error;
       if (added && !committed) {
         try {
-          await this.persistCurrentSession();
+          await this.sessionPersistence.save();
           committed = true;
           if (view) {
             await this.postState(view);
@@ -1369,7 +1385,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     let persisted = false;
     try {
       pending.splice(index, 1);
-      await this.persistCurrentSession();
+      await this.sessionPersistence.save();
       persisted = true;
       await this.post(view, {
         type: "attachmentsUpdated",
@@ -1636,7 +1652,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         );
       }
       this.sessionLifecycle.current.executionStatus = "running";
-      await this.persistCurrentSession();
+      await this.sessionPersistence.save();
       await this.sessionLifecycle.postSessions(view);
       this.startModelPolling();
       await this.publishInspector(requestId, active);
@@ -1696,7 +1712,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.endRequest(requestId);
       this.status = this.models.length > 0 ? "ready" : "disconnected";
       await this.postToCurrent({ type: "status", status: this.status });
-      await this.flushSessionSave().catch((error: unknown) =>
+      await this.sessionPersistence.flush().catch((error: unknown) =>
         this.sessionLifecycle.postSessionError(
           view,
           `Session save failed: ${this.errorMessage(error)}`,
@@ -1833,7 +1849,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.sessionLifecycle.current.workspaceUri = folder.uri.toString();
       this.status = "generating";
       this.sessionLifecycle.current.executionStatus = "running";
-      await this.persistCurrentSession();
+      await this.sessionPersistence.save();
       await this.sessionLifecycle.postSessions(view);
       this.startModelPolling();
       await this.postState(view);
@@ -2019,7 +2035,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.endRequest(requestId);
       this.status = this.models.length > 0 ? "ready" : "disconnected";
       await this.postToCurrent({ type: "status", status: this.status });
-      await this.flushSessionSave().catch((error: unknown) =>
+      await this.sessionPersistence.flush().catch((error: unknown) =>
         this.sessionLifecycle.postSessionError(
           view,
           `Session save failed: ${this.errorMessage(error)}`,
@@ -2334,7 +2350,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     view: vscode.WebviewView,
     requestId?: string,
   ): Promise<boolean> {
-    if (this.sessionLifecycle.current.readOnly) {
+    const session = this.sessionLifecycle.current;
+    if (session.readOnly) {
       const message =
         "This session is open read-only in another VS Code window.";
       if (requestId) {
@@ -2344,12 +2361,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       }
       return false;
     }
-    if (!this.sessionLifecycle.lease) {
-      this.sessionLifecycle.lease = await this.sessionStore.acquireSessionLock(
-        this.sessionLifecycle.current.id,
-      );
-      if (!this.sessionLifecycle.lease) {
-        this.sessionLifecycle.current.readOnly = true;
+    if (!(await this.sessionPersistence.acquireCurrentLease())) {
+      if (session === this.sessionLifecycle.current) {
         const message =
           "Another VS Code window is editing this session. It is now read-only.";
         if (requestId) {
@@ -2358,81 +2371,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           await this.sessionLifecycle.postSessionError(view, message);
         }
         await this.postState(view);
-        return false;
       }
+      return false;
     }
     return true;
-  }
-
-  private async persistCurrentSession(): Promise<void> {
-    if (!this.sessionLifecycle.hasCurrentConversation() || this.sessionLifecycle.current.readOnly) {
-      return;
-    }
-    if (!this.sessionLifecycle.lease) {
-      this.sessionLifecycle.lease = await this.sessionStore.acquireSessionLock(
-        this.sessionLifecycle.current.id,
-      );
-      if (!this.sessionLifecycle.lease) {
-        this.sessionLifecycle.current.readOnly = true;
-        throw new Error(
-          "Another VS Code window is editing this session; saving was stopped.",
-        );
-      }
-    }
-    const session = this.sessionLifecycle.current;
-    const isNewSession = session.revision === 0;
-    let revision: number;
-    try {
-      revision = await this.sessionStore.saveSession(
-        {
-          schemaVersion: 1,
-          revision: session.revision,
-          id: session.id,
-          title: session.title,
-          createdAt: session.createdAt,
-          updatedAt: session.updatedAt,
-          titleIsCustom: session.titleIsCustom,
-          preferences: { ...session.preferences },
-          chatConversation: session.chatConversation,
-          agentConversation: session.agentConversation,
-          executionStatus: session.executionStatus,
-          ...(session.partialExecution
-            ? { partialExecution: session.partialExecution }
-            : {}),
-          ...(session.contextMemory
-            ? { contextMemory: session.contextMemory }
-            : {}),
-          ...(session.lastInspector
-            ? { lastInspector: session.lastInspector }
-            : {}),
-          ...(session.workspaceUri
-            ? { workspaceUri: session.workspaceUri }
-            : {}),
-        },
-        this.sessionLifecycle.lease,
-      );
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        (error.message.includes("editing lock was lost") ||
-          error.message.includes("changed in another VS Code window"))
-      ) {
-        session.readOnly = true;
-      }
-      throw error;
-    }
-    session.revision = revision;
-    this.sessionLifecycle.recordSavedSession(session);
-    if (isNewSession) {
-      await this.sessionStore.setLastSession(session.id);
-    }
   }
 
   private async persistCompletedSession(
     view: vscode.WebviewView,
   ): Promise<void> {
     try {
-      await this.persistCurrentSession();
+      await this.sessionPersistence.save();
     } catch (error) {
       console.error("Unable to persist the completed session.", error);
       await this.sessionLifecycle.postSessionError(
@@ -2457,39 +2406,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       };
       this.sessionLifecycle.current.lastInspector = this.persistentInspector(active);
     }
-    if (this.sessionSaveTimer) {
-      clearTimeout(this.sessionSaveTimer);
-    }
-    this.sessionSaveTimer = setTimeout(() => {
-      this.sessionSaveTimer = undefined;
-      this.sessionSavePromise = this.sessionSavePromise
-        .catch(() => undefined)
-        .then(() => this.persistCurrentSession())
-        .catch((error: unknown) => {
-          console.error("Unable to persist the current session.", error);
-          const activeRequest = this.sessionLifecycle.current.latestExecution;
-          if (
-            activeRequest &&
-            this.activeRequests.has(activeRequest.requestId)
-          ) {
-            activeRequest.controller.abort();
-          }
-          void this.postToCurrent({
-            type: "status",
-            status: "error",
-            message: `Session save failed: ${this.errorMessage(error)}`,
-          });
-        });
-    }, 500);
-  }
-
-  private async flushSessionSave(): Promise<void> {
-    if (this.sessionSaveTimer) {
-      clearTimeout(this.sessionSaveTimer);
-      this.sessionSaveTimer = undefined;
-    }
-    await this.sessionSavePromise;
-    await this.persistCurrentSession();
+    this.sessionPersistence.schedule();
   }
 
   private savePartialResponse(active: ActiveRequest): void {
@@ -3118,7 +3035,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         };
       }
       this.sessionLifecycle.current.updatedAt = Date.now();
-      await this.persistCurrentSession();
+      await this.sessionPersistence.save();
       const message =
         `Compacted ${result.summarizedMessages} historical messages into a ` +
         `~${summaryTokenBudget}-token reference summary. The transcript is unchanged.`;
@@ -3196,7 +3113,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         : "Cleared the current workspace Agent summary; original transcript messages remain available.",
       { mode, workspaceUri },
     );
-    await this.persistCurrentSession();
+    await this.sessionPersistence.save();
     await this.post(view, {
       type: "contextCompaction",
       state: "succeeded",
@@ -3713,10 +3630,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         clearInterval(this.pollingTimer);
       }
       this.pollingTimer = undefined;
-      if (this.sessionSaveTimer) {
-        clearTimeout(this.sessionSaveTimer);
-      }
-      this.sessionSaveTimer = undefined;
+      this.sessionPersistence.cancelScheduledSave();
       this.pollController?.abort();
       this.pollController = undefined;
       this.modelRefreshController?.abort();
@@ -3730,16 +3644,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         );
       }
       try {
-        await this.sessionSavePromise;
-        await this.persistCurrentSession();
+        await this.sessionPersistence.flush();
       } catch (error) {
         console.error(
           "Unable to flush session state during extension deactivation.",
           error,
         );
       }
-      await this.sessionStore.releaseSessionLock(this.sessionLifecycle.lease);
-      this.sessionLifecycle.lease = undefined;
+      await this.sessionStore.releaseSessionLock(this.sessionPersistence.lease);
+      this.sessionPersistence.lease = undefined;
       this.currentView = undefined;
     })();
     return this.deactivation;

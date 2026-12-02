@@ -1,5 +1,6 @@
+import type { SessionPersistence } from "./SessionPersistence";
 import { randomBytes } from "node:crypto";
-import type { SessionLease, SessionStore } from "../../SessionStore";
+import type { SessionStore } from "../../SessionStore";
 import { DEFAULT_CHAT_PREFERENCES } from "../../shared/constants/preferences.constants";
 import type { ExtensionResponse } from "../../shared/protocol/types/response.types";
 import type { WebviewStateSnapshot } from "../../shared/protocol/types/snapshot.types";
@@ -13,8 +14,7 @@ interface SessionLifecycleDependencies<View> {
   getSessionStore(): SessionStore;
   hasActiveRequests(): boolean;
   resetAgentWorkspace(): void;
-  flushSessionSave(): Promise<void>;
-  persistCurrentSession(): Promise<void>;
+  persistence: Pick<SessionPersistence, "lease" | "save" | "flush">;
   ensureWritableSession(view: View): Promise<boolean>;
   post(view: View, response: ExtensionResponse): Promise<boolean>;
   postState(view: View): Promise<void>;
@@ -27,7 +27,6 @@ interface SessionLifecycleDependencies<View> {
 export class SessionLifecycle<View> {
   private readonly sessions = new Map<string, ChatSessionSummary>();
   private currentSession = this.createSession();
-  lease?: SessionLease;
 
   constructor(private readonly dependencies: SessionLifecycleDependencies<View>) {}
 
@@ -56,7 +55,7 @@ export class SessionLifecycle<View> {
     index: Awaited<ReturnType<SessionStore["initialize"]>>,
     fallbackPreferences?: ChatPreferences,
   ): Promise<void> {
-    this.lease = undefined;
+    this.dependencies.persistence.lease = undefined;
     this.replaceSessionSummaries(index.sessions);
     if (!index.lastSessionId) {
       this.currentSession = this.createSession(fallbackPreferences);
@@ -79,14 +78,14 @@ export class SessionLifecycle<View> {
       return;
     }
     this.currentSession = this.hydrateSession(stored, !lease);
-    this.lease = lease;
+    this.dependencies.persistence.lease = lease;
     if (
       lease &&
       (stored.executionStatus === "running" ||
         stored.executionStatus === "awaiting-approval")
     ) {
       this.recoverInterruptedSession();
-      await this.dependencies.persistCurrentSession();
+      await this.dependencies.persistence.save();
     }
     await this.sessionStore.setLastSession(stored.id);
   }
@@ -112,18 +111,10 @@ export class SessionLifecycle<View> {
     };
   }
 
-  hasCurrentConversation(): boolean {
-    return (
-      this.currentSession.chatConversation.length > 0 ||
-      this.currentSession.agentConversation.length > 0 ||
-      (this.currentSession.pendingAttachments?.length ?? 0) > 0
-    );
-  }
-
   async startNewSession(): Promise<void> {
     const preferences = { ...this.currentSession.preferences };
-    await this.sessionStore.releaseSessionLock(this.lease);
-    this.lease = undefined;
+    await this.sessionStore.releaseSessionLock(this.dependencies.persistence.lease);
+    this.dependencies.persistence.lease = undefined;
     this.currentSession = this.createSession(preferences);
     this.dependencies.resetAgentWorkspace();
   }
@@ -183,18 +174,18 @@ export class SessionLifecycle<View> {
         }
         if (stored) {
           this.currentSession = this.hydrateSession(stored, false);
-          this.lease = lease;
+          this.dependencies.persistence.lease = lease;
           if (
             stored.executionStatus === "running" ||
             stored.executionStatus === "awaiting-approval"
           ) {
             this.recoverInterruptedSession();
-            await this.dependencies.persistCurrentSession();
+            await this.dependencies.persistence.save();
           }
         } else {
           await this.sessionStore.releaseSessionLock(lease);
           this.currentSession = this.createSession(this.currentSession.preferences);
-          this.lease = undefined;
+          this.dependencies.persistence.lease = undefined;
         }
       }
     }
@@ -233,7 +224,7 @@ export class SessionLifecycle<View> {
       await this.postSessions(view);
       return;
     }
-    await this.dependencies.flushSessionSave();
+    await this.dependencies.persistence.flush();
     let loaded: PersistedSession | undefined;
     try {
       loaded = await this.sessionStore.loadSession(sessionId);
@@ -271,9 +262,9 @@ export class SessionLifecycle<View> {
       await this.postSessions(view);
       return;
     }
-    const previousLease = this.lease;
+    const previousLease = this.dependencies.persistence.lease;
     this.currentSession = this.hydrateSession(loaded, !nextLease);
-    this.lease = nextLease;
+    this.dependencies.persistence.lease = nextLease;
     this.dependencies.resetAgentWorkspace();
     if (
       nextLease &&
@@ -281,7 +272,7 @@ export class SessionLifecycle<View> {
         loaded.executionStatus === "awaiting-approval")
     ) {
       this.recoverInterruptedSession();
-      await this.dependencies.persistCurrentSession();
+      await this.dependencies.persistence.save();
     }
     await this.sessionStore.setLastSession(sessionId);
     await this.sessionStore.releaseSessionLock(previousLease);
@@ -319,7 +310,7 @@ export class SessionLifecycle<View> {
       this.currentSession.title = title;
       this.currentSession.titleIsCustom = true;
       this.currentSession.updatedAt = Date.now();
-      await this.dependencies.persistCurrentSession();
+      await this.dependencies.persistence.save();
     } else {
       const lease = await this.sessionStore.acquireSessionLock(sessionId);
       if (!lease) {
@@ -372,14 +363,14 @@ export class SessionLifecycle<View> {
       return;
     }
     if (sessionId === this.currentSession.id) {
-      await this.dependencies.flushSessionSave();
+      await this.dependencies.persistence.flush();
     }
     if (!(await this.dependencies.confirmDelete(summary.title))) {
       return;
     }
     const lease =
       sessionId === this.currentSession.id
-        ? this.lease
+        ? this.dependencies.persistence.lease
         : await this.sessionStore.acquireSessionLock(sessionId);
     if (!lease) {
       await this.postSessionError(
@@ -402,7 +393,7 @@ export class SessionLifecycle<View> {
     }
     if (deletingCurrent) {
       const preferences = { ...this.currentSession.preferences };
-      this.lease = undefined;
+      this.dependencies.persistence.lease = undefined;
       this.currentSession = this.createSession(preferences);
       this.dependencies.resetAgentWorkspace();
       await this.sessionStore.setLastSession(undefined);
