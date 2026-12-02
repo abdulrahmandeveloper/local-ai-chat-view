@@ -14,8 +14,7 @@ interface SessionLifecycleDependencies<View> {
   getSessionStore(): SessionStore;
   hasActiveRequests(): boolean;
   resetAgentWorkspace(): void;
-  persistence: Pick<SessionPersistence, "lease" | "save" | "flush">;
-  ensureWritableSession(view: View): Promise<boolean>;
+  persistence: Pick<SessionPersistence, "lease" | "save" | "flush" | "acquireCurrentLease">;
   post(view: View, response: ExtensionResponse): Promise<boolean>;
   postState(view: View): Promise<void>;
   getStateSnapshot(): WebviewStateSnapshot;
@@ -210,6 +209,37 @@ export class SessionLifecycle<View> {
     }
   }
 
+  async ensureWritableSession(
+    view: View,
+    requestId?: string,
+  ): Promise<boolean> {
+    const session = this.currentSession;
+    if (session.readOnly) {
+      const message =
+        "This session is open read-only in another VS Code window.";
+      if (requestId) {
+        await this.dependencies.post(view, { type: "chatError", requestId, message });
+      } else {
+        await this.postSessionError(view, message);
+      }
+      return false;
+    }
+    if (!(await this.dependencies.persistence.acquireCurrentLease())) {
+      if (session === this.currentSession) {
+        const message =
+          "Another VS Code window is editing this session. It is now read-only.";
+        if (requestId) {
+          await this.dependencies.post(view, { type: "chatError", requestId, message });
+        } else {
+          await this.postSessionError(view, message);
+        }
+        await this.dependencies.postState(view);
+      }
+      return false;
+    }
+    return true;
+  }
+
   async switchSession(
     sessionId: string,
     view: View,
@@ -304,7 +334,7 @@ export class SessionLifecycle<View> {
       return;
     }
     if (sessionId === this.currentSession.id) {
-      if (!(await this.dependencies.ensureWritableSession(view))) {
+      if (!(await this.ensureWritableSession(view))) {
         return;
       }
       this.currentSession.title = title;

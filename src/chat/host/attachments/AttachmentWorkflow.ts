@@ -5,7 +5,7 @@ import {
   MAX_SESSION_ATTACHMENT_COUNT,
 } from "../../../attachments/constants/limits.constants";
 import type { AttachmentReference } from "../../../attachments/types/attachment.types";
-import { WorkspaceService } from "../../../services/WorkspaceService";
+import { WorkspaceService } from "../../../workspace/WorkspaceService";
 import type { WebviewRequest } from "../../shared/protocol/types/request.types";
 import type { ExtensionResponse } from "../../shared/protocol/types/response.types";
 import type { SessionStorageCoordinator } from "../sessions/SessionStorageCoordinator";

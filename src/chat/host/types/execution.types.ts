@@ -1,5 +1,5 @@
 import type { AgentMessage } from "../../../agent/types/agent.types";
-import type { OllamaInferenceStats, OllamaRunningModel } from "../../../service/ollama-service";
+import type { OllamaInferenceStats, OllamaRunningModel } from "../../../integrations/ollama/OllamaService";
 import type { ContextSummary } from "../../shared/types/context.types";
 import type { ExecutionPhase } from "../../shared/types/execution.types";
 import type { InspectorSnapshot } from "../../shared/types/inspector.types";
