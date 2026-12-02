@@ -331,6 +331,15 @@ export function mountTranscript(messageList: HTMLOListElement, actions: Transcri
       const retained = !switchedSession && stream && stream.requestId === streamRequestId
         ? activeAssistantItem
         : null;
+      const previousResponses = switchedSession ? [] : Array.from(messageList.children)
+        .filter((child): child is HTMLLIElement =>
+          child.className === "message message--assistant" && child !== retained,
+        );
+      const previousById = new Map(
+        previousResponses.flatMap((item) =>
+          item.dataset.messageId ? [[item.dataset.messageId, item] as const] : [],
+        ),
+      );
       restoreLatestCopyButton();
       const retainedCopy = retained ? latestAssistantCopyButton : null;
       for (const child of Array.from(messageList.children)) {
@@ -347,16 +356,33 @@ export function mountTranscript(messageList: HTMLOListElement, actions: Transcri
       const messages = [...chat, ...agent].sort(
         (left, right) => (left.timestamp ?? 0) - (right.timestamp ?? 0),
       );
+      let assistantIndex = 0;
       for (const message of messages) {
-        if (message.role !== "system") {
-          appendMessage(
-            message.role,
-            message.content,
-            message.thinking,
-            message.role === "tool" ? message.name : undefined,
-            undefined,
-            message.attachments,
-          );
+        if (message.role === "system") {
+          continue;
+        }
+        const item = appendMessage(
+          message.role,
+          message.content,
+          message.thinking,
+          message.role === "tool" ? message.name : undefined,
+          undefined,
+          message.attachments,
+        );
+        if (message.role !== "assistant") {
+          continue;
+        }
+        const atPosition = previousResponses[assistantIndex++];
+        const previous = (message.id ? previousById.get(message.id) : undefined) ??
+          (atPosition?.dataset.rawMarkdown === message.content ? atPosition : undefined);
+        const previousReasoning = previous?.querySelector<HTMLDetailsElement>(".message__reasoning");
+        const reasoning = item.querySelector<HTMLDetailsElement>(".message__reasoning");
+        if (reasoning && previousReasoning?.open &&
+            previousReasoning.querySelector("pre")?.textContent === message.thinking) {
+          reasoning.open = true;
+        }
+        if (message.id) {
+          item.dataset.messageId = message.id;
         }
       }
       if (retained) {
