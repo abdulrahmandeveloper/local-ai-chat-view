@@ -2,7 +2,7 @@ import * as assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SessionStore } from "../chat/SessionStore";
+import { SessionStore } from "../chat/host/sessions/SessionStore";
 import { SessionPersistence } from "../chat/host/sessions/SessionPersistence";
 import type { ChatSession } from "../chat/host/types/execution.types";
 import { DEFAULT_CHAT_PREFERENCES } from "../chat/shared/constants/preferences.constants";

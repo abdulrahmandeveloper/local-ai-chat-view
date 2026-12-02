@@ -29,11 +29,11 @@ import type { AgentPayload } from "../chat/shared/protocol/types/request.types";
 import type { PersistedSession } from "../chat/shared/types/session.types";
 import type { ChatPayload } from "../integrations/ollama/types/payload.types";
 import { ChatViewProvider } from "../chat/ChatViewProvider";
-import { SessionStore } from "../chat/SessionStore";
+import { SessionStore } from "../chat/host/sessions/SessionStore";
 import {
   canonicalizeExistingStorageDirectory,
   resolveSessionStorageLocation,
-} from "../chat/sessionStorageLocation";
+} from "../chat/host/utilities/sessionStorageLocation";
 import {
   createSessionStorageDraft,
   sessionStorageDraftNeedsApply,
