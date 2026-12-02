@@ -6,7 +6,7 @@ import type {
   AttachmentReference,
   WorkspaceAttachmentCandidate,
 } from "./types/attachment.types";
-import { isSensitiveWorkspacePath, WorkspaceService } from "../services/WorkspaceService";
+import { isSensitiveWorkspacePath, WorkspaceService } from "../workspace/WorkspaceService";
 import { AttachmentStore } from "./AttachmentStore";
 import { MAX_ATTACHMENT_BYTES } from "./constants/limits.constants";
 

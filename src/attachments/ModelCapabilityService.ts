@@ -1,5 +1,5 @@
 import type { ModelCapabilities } from "./types/attachment.types";
-import { OllamaModel, OllamaService } from "../service/ollama-service";
+import { OllamaModel, OllamaService } from "../integrations/ollama/OllamaService";
 
 interface CachedCapability {
   identity: string;
