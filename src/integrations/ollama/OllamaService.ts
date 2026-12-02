@@ -1,10 +1,10 @@
-import type { AgentMessage, ToolCall } from "../agent/types/agent.types";
-import type { ModelCapabilities } from "../attachments/types/attachment.types";
+import type { AgentMessage, ToolCall } from "../../agent/types/agent.types";
+import type { ModelCapabilities } from "../../attachments/types/attachment.types";
 import type {
   ChatPayload,
   OllamaAgentPayload,
   OllamaChatMessage,
-} from "../integrations/ollama/types/payload.types";
+} from "./types/payload.types";
 
 export interface OllamaModel {
   name: string;
