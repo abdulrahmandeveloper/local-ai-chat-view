@@ -1,52 +1,43 @@
-import { mountComposer } from "./webview/components/Composer";
-import { mountAttachmentPicker } from "./webview/components/AttachmentPicker";
-import { mountSettingsPanel } from "./webview/components/SettingsPanel";
-import { mountSessionPanel } from "./webview/components/SessionPanel";
-import { mountInspectorPanel } from "./webview/components/InspectorPanel";
-import { formatBytes } from "./webview/utilities/formatMetrics";
+import { mountTranscript } from "./components/Transcript";
+import { mountComposer } from "./components/Composer";
+import { mountAttachmentPicker } from "./components/AttachmentPicker";
+import { mountSettingsPanel } from "./components/SettingsPanel";
+import { mountSessionPanel } from "./components/SessionPanel";
+import { mountInspectorPanel } from "./components/InspectorPanel";
+import { formatBytes } from "./utilities/formatMetrics";
 import {
   mountChatHeader,
   type HeaderPanel,
-} from "./webview/components/ChatHeader";
-import { mountApprovalPanel } from "./webview/components/ApprovalPanel";
-import type { AgentMessage } from "../agent/types/agent.types";
+} from "./components/ChatHeader";
+import { mountApprovalPanel } from "./components/ApprovalPanel";
+import type { AgentMessage } from "../../agent/types/agent.types";
 import type {
   AttachmentReference,
   ModelCapabilities,
-} from "../attachments/types/attachment.types";
-import type { ChatPayload } from "../integrations/ollama/types/payload.types";
+} from "../../attachments/types/attachment.types";
+import type { ChatPayload } from "../../integrations/ollama/types/payload.types";
 import type {
   AgentPayload,
   ChatRequestPayload,
-} from "./shared/protocol/types/request.types";
-import type { ExtensionResponse } from "./shared/protocol/types/response.types";
-import type { WebviewController } from "./webview/controllers/WebviewController";
-import { isRecord } from "./shared/utilities/isRecord";
+} from "../shared/protocol/types/request.types";
+import type { ExtensionResponse } from "../shared/protocol/types/response.types";
+import type { WebviewController } from "./controllers/WebviewController";
+import { isRecord } from "../shared/utilities/isRecord";
 import type {
-  ActiveExecutionSnapshot,
   ChatStatus,
   WebviewStateSnapshot,
-} from "./shared/protocol/types/snapshot.types";
-import type {
-  InspectorSnapshot,
-} from "./shared/types/inspector.types";
-import type { ConversationMessage } from "./shared/types/message.types";
-import type { ChatPreferences } from "./shared/types/preferences.types";
-import { DEFAULT_CHAT_PREFERENCES } from "./shared/constants/preferences.constants";
+} from "../shared/protocol/types/snapshot.types";
+import type { ConversationMessage } from "../shared/types/message.types";
+import type { ChatPreferences } from "../shared/types/preferences.types";
+import { DEFAULT_CHAT_PREFERENCES } from "../shared/constants/preferences.constants";
 import type {
   ChatMode,
   ChatViewState,
   ModelInfo,
-} from "./webview/types/webviewState.types";
-import { createIcon } from "./icons";
-import { renderMarkdown } from "./markdown";
+} from "./types/webviewState.types";
+
 export function mountChatView(controller: WebviewController) {
   let attachmentPreviews = new Map<string, string>();
-  let activeAssistantItem: HTMLLIElement | null = null;
-  let latestUserItem: HTMLLIElement | null = null;
-  let latestAssistantItem: HTMLLIElement | null = null;
-  let latestAssistantCopyButton: HTMLButtonElement | null = null;
-  let streamRenderFrame: number | null = null;
   const header = mountChatHeader(document, {
     onModelChange: changeModel,
     onModeChange: changeMode,
@@ -57,7 +48,10 @@ export function mountChatView(controller: WebviewController) {
 
   const chatForm = requiredElement<HTMLFormElement>("chat-form");
   const messageInput = requiredElement<HTMLTextAreaElement>("message-input");
-  const messageList = requiredElement<HTMLOListElement>("messages");
+  const transcript = mountTranscript(requiredElement<HTMLOListElement>("messages"), {
+    getModelLabel: () => controller.state.selectedModel || header.selectedModel,
+    renderAttachments: (attachments) => createAttachmentChips(attachments, false),
+  });
   const sessions = mountSessionPanel(
     requiredElement<HTMLDetailsElement>("sessions-panel"),
     requiredElement<HTMLDialogElement>("session-rename-dialog"),
@@ -91,9 +85,6 @@ export function mountChatView(controller: WebviewController) {
     onCompact: () => controller.send({ type: "compactContext" }),
     onClearSummary: () => controller.send({ type: "clearContextSummary" }),
   });
-  const executionStatus = requiredElement<HTMLLIElement>("execution-status");
-  const executionState = requiredElement<HTMLSpanElement>("execution-state");
-  const agentStatus = requiredElement<HTMLSpanElement>("agent-status");
   const approvalPanel = mountApprovalPanel(
     requiredElement<HTMLElement>("approval-panel"),
     submitApproval,
@@ -257,153 +248,6 @@ export function mountChatView(controller: WebviewController) {
     }
   }
 
-  function appendMessage(
-    role: "user" | "assistant" | "tool" | "error",
-    text: string,
-    thinking = "",
-    toolName?: string,
-    toolPath?: string,
-    attachments: AttachmentReference[] = [],
-  ): HTMLLIElement {
-    const item = document.createElement("li");
-    item.className = `message message--${role}`;
-    if (role === "user") {
-      latestUserItem = item;
-    }
-    if (role === "assistant") {
-      restoreLatestCopyButton();
-      item.dataset.rawMarkdown = text;
-      latestAssistantItem = item;
-      const modelName = controller.state.selectedModel || header.selectedModel;
-      if (modelName) {
-        const modelLabel = document.createElement("div");
-        modelLabel.className = "message__model";
-        modelLabel.append(createIcon("sparkle"));
-        const modelText = document.createElement("span");
-        modelText.textContent = modelName;
-        modelLabel.append(modelText);
-        item.append(modelLabel);
-      }
-    }
-    if (role === "assistant" && thinking) {
-      appendThinking(item, thinking);
-    }
-    if (role === "tool") {
-      const details = document.createElement("details");
-      details.className = "tool-card";
-      const summary = document.createElement("summary");
-      const name = document.createElement("span");
-      name.className = "tool-card__name";
-      name.textContent = toolName || "Tool result";
-      const path = document.createElement("span");
-      path.className = "tool-card__path";
-      path.textContent = toolPath ?? "";
-      summary.append(name, path);
-      details.append(summary);
-      const content = document.createElement("div");
-      content.className = "tool-card__result message__content";
-      renderMarkdown(content, text, copyText);
-      details.append(content);
-      item.append(details);
-      messageList.append(item);
-      placeExecutionStatus();
-      scrollToLatest();
-      return item;
-    }
-    const content = document.createElement("div");
-    content.className = "message__content";
-    if (role === "assistant") {
-      renderMarkdown(content, text, copyText);
-    } else {
-      content.textContent = text;
-    }
-    item.append(content);
-    if (attachments.length > 0) {
-      item.append(createAttachmentChips(attachments, false));
-    }
-    if (role === "assistant") {
-      const actions = document.createElement("div");
-      actions.className = "message__actions";
-      const copy = document.createElement("button");
-      copy.type = "button";
-      copy.className = "icon-button";
-      copy.append(createIcon("copy"));
-      copy.title = "Copy assistant response";
-      copy.setAttribute("aria-label", "Copy assistant response");
-      copy.disabled = !text;
-      copy.addEventListener("click", () =>
-        copyText(item.dataset.rawMarkdown ?? "", copy),
-      );
-      latestAssistantCopyButton = copy;
-      actions.append(copy);
-      item.append(actions);
-    }
-    messageList.append(item);
-    placeExecutionStatus();
-    scrollToLatest();
-    return item;
-  }
-
-  async function copyText(
-    text: string,
-    button: HTMLButtonElement,
-  ): Promise<void> {
-    const previousTitle = button.title;
-    const previousLabel = button.getAttribute("aria-label") ?? "Copy";
-    let success = false;
-    try {
-      await navigator.clipboard.writeText(text);
-      success = true;
-    } catch {
-      success = false;
-    }
-    button.replaceChildren(createIcon(success ? "check" : "copy"));
-    button.title = success ? "Copied" : "Clipboard access is unavailable";
-    button.setAttribute("aria-label", success ? "Copied" : "Copy failed");
-    setTimeout(() => {
-      if (!button.isConnected) {
-        return;
-      }
-      button.replaceChildren(createIcon("copy"));
-      button.title = previousTitle;
-      button.setAttribute("aria-label", previousLabel);
-    }, 1600);
-  }
-
-  function appendThinking(item: HTMLLIElement, thinking: string): void {
-    let details = item.querySelector<HTMLDetailsElement>(".message__reasoning");
-    if (!details) {
-      details = document.createElement("details");
-      details.className = "message__reasoning";
-      const summary = document.createElement("summary");
-      summary.textContent = "Reasoning";
-      const pre = document.createElement("pre");
-      pre.className = "message__thinking";
-      details.append(summary, pre);
-      const modelLabel = item.querySelector(".message__model");
-      if (modelLabel) {
-        modelLabel.after(details);
-      } else {
-        item.prepend(details);
-      }
-    }
-    const pre = details.querySelector<HTMLPreElement>("pre");
-    if (pre) {
-      pre.textContent = thinking;
-    }
-  }
-
-  function scrollToLatest(): void {
-    const nearBottom =
-      messageList.scrollHeight -
-        messageList.scrollTop -
-        messageList.clientHeight <
-      100;
-    if (nearBottom || controller.state.activeRequestId) {
-      messageList.scrollTop = messageList.scrollHeight;
-    }
-  }
-
   function createAttachmentChips(
     references: AttachmentReference[],
     removable: boolean,
@@ -494,119 +338,10 @@ export function mountChatView(controller: WebviewController) {
     updateControls();
   }
 
-  function scheduleStreamRender(): void {
-    if (streamRenderFrame !== null) {
-      return;
-    }
-    streamRenderFrame = requestAnimationFrame(() => {
-      streamRenderFrame = null;
-      renderStreamedAssistant();
-    });
-  }
-
-  function renderStreamedAssistant(): void {
-    if (
-      !controller.state.streamedContent &&
-      !controller.state.streamedThinking
-    ) {
-      return;
-    }
-    if (!activeAssistantItem) {
-      activeAssistantItem = appendMessage(
-        "assistant",
-        controller.state.streamedContent,
-        controller.state.streamedThinking,
-      );
-      return;
-    }
-    activeAssistantItem.dataset.rawMarkdown = controller.state.streamedContent;
-    if (controller.state.streamedThinking) {
-      appendThinking(activeAssistantItem, controller.state.streamedThinking);
-    }
-    const content =
-      activeAssistantItem.querySelector<HTMLDivElement>(".message__content");
-    if (content) {
-      renderMarkdown(content, controller.state.streamedContent, copyText);
-    }
-    if (latestAssistantCopyButton) {
-      latestAssistantCopyButton.disabled =
-        controller.state.streamedContent.length === 0;
-    }
-  }
-
-  function cancelStreamRender(): void {
-    if (streamRenderFrame !== null) {
-      cancelAnimationFrame(streamRenderFrame);
-      streamRenderFrame = null;
-    }
-  }
-
-  function updateExecutionState(phase: InspectorSnapshot["phase"]): void {
-    const labels: Record<InspectorSnapshot["phase"], string> = {
-      idle: "Idle",
-      "loading-model": "Loading model",
-      "processing-request": "Processing request",
-      "receiving-reasoning": "Receiving reasoning output",
-      "generating-response": "Generating response",
-      "requesting-tool": "Requesting tool",
-      "executing-tool": "Executing tool",
-      "awaiting-approval": "Awaiting user approval",
-      completed: "Completed",
-      cancelled: "Cancelled",
-      failed: "Failed",
-      interrupted: "Interrupted",
-    };
-    executionState.textContent = labels[phase] ?? "Idle";
-    executionState.dataset.phase = phase;
-    executionState.hidden = phase === "idle";
-    placeExecutionStatus();
-  }
-
-  function placeExecutionStatus(): void {
-    const assistantFollowsUser =
-      latestAssistantItem !== null &&
-      latestUserItem !== null &&
-      Boolean(
-        latestUserItem.compareDocumentPosition(latestAssistantItem) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-      );
-    const anchor = assistantFollowsUser ? latestAssistantItem : latestUserItem;
-    const hasAnchor = anchor !== null && messageList.contains(anchor);
-    const isVisible =
-      hasAnchor && !(executionState.hidden && agentStatus.hidden);
-    executionStatus.hidden = !isVisible;
-    if (
-      anchor &&
-      messageList.contains(anchor) &&
-      anchor.nextSibling !== executionStatus
-    ) {
-      messageList.insertBefore(executionStatus, anchor.nextSibling);
-    }
-    if (
-      isVisible &&
-      anchor === latestAssistantItem &&
-      latestAssistantCopyButton
-    ) {
-      executionStatus.append(latestAssistantCopyButton);
-    } else {
-      restoreLatestCopyButton();
-    }
-  }
-
-  function restoreLatestCopyButton(): void {
-    if (latestAssistantCopyButton?.parentElement !== executionStatus) {
-      return;
-    }
-    const actions =
-      latestAssistantItem?.querySelector<HTMLDivElement>(".message__actions");
-    actions?.append(latestAssistantCopyButton);
-  }
-
   function renderStateSnapshot(
     snapshot: WebviewStateSnapshot,
     previousSessionId: string,
   ): void {
-    cancelStreamRender();
     if (previousSessionId !== snapshot.currentSessionId) {
       attachmentPreviews.clear();
       inspector.resetCompaction();
@@ -617,75 +352,34 @@ export function mountChatView(controller: WebviewController) {
     header.setMode(controller.state.mode);
     header.setModels(controller.state.models, controller.state.selectedModel);
 
-    restoreLatestCopyButton();
-    messageList.replaceChildren();
-    latestUserItem = null;
-    latestAssistantItem = null;
-    latestAssistantCopyButton = null;
-    const messages = [
-      ...controller.state.chatConversation.map((message) => ({
-        ...message,
-        mode: "chat" as const,
-      })),
-      ...controller.state.agentConversation.map((message) => ({
-        ...message,
-        mode: "agent" as const,
-      })),
-    ].sort((left, right) => (left.timestamp ?? 0) - (right.timestamp ?? 0));
-    for (const message of messages) {
-      if (message.role === "system") {
-        continue;
-      }
-      appendMessage(
-        message.role === "tool" ? "tool" : message.role,
-        message.content,
-        message.thinking,
-        message.role === "tool" ? message.name : undefined,
-        undefined,
-        message.attachments,
-      );
-    }
+    const execution = snapshot.activeExecution;
+    transcript.restore(
+      controller.state.chatConversation,
+      controller.state.agentConversation,
+      execution,
+      previousSessionId !== snapshot.currentSessionId,
+    );
     renderPendingAttachments();
 
-    const execution: ActiveExecutionSnapshot | undefined =
-      snapshot.activeExecution;
-    activeAssistantItem = null;
-    if (
-      execution &&
-      (execution.active ||
-        execution.phase === "cancelled" ||
-        execution.phase === "failed")
-    ) {
-      if (
-        controller.state.streamedContent ||
-        controller.state.streamedThinking
-      ) {
-        activeAssistantItem = appendMessage(
-          "assistant",
-          controller.state.streamedContent,
-          controller.state.streamedThinking,
-        );
-      }
-    }
     if (controller.state.activeInspector) {
       if (!execution) {
         inspector.showRestoredRequest();
       }
       inspector.update(controller.state.activeInspector);
-      updateExecutionState(controller.state.activeInspector.phase);
+      transcript.setExecutionPhase(controller.state.activeInspector.phase);
     } else if (
       snapshot.executionStatus === "running" ||
       snapshot.executionStatus === "awaiting-approval"
     ) {
       inspector.showEmpty(true);
-      updateExecutionState(
+      transcript.setExecutionPhase(
         snapshot.executionStatus === "awaiting-approval"
           ? "awaiting-approval"
           : "processing-request",
       );
     } else {
       inspector.showEmpty(false);
-      updateExecutionState(
+      transcript.setExecutionPhase(
         snapshot.executionStatus === "interrupted"
           ? "interrupted"
           : snapshot.executionStatus === "completed" ||
@@ -695,10 +389,9 @@ export function mountChatView(controller: WebviewController) {
             : "idle",
       );
     }
-    agentStatus.hidden =
-      !controller.state.activeRequestId ||
-      controller.state.activeMode !== "agent";
-    placeExecutionStatus();
+    transcript.setAgentVisible(
+      Boolean(controller.state.activeRequestId) && controller.state.activeMode === "agent",
+    );
     approvalPanel.update(controller.state.activeApproval);
     if (snapshot.sessionStorage.available) {
       setStatus(snapshot.status);
@@ -708,7 +401,6 @@ export function mountChatView(controller: WebviewController) {
         snapshot.sessionStorage.error ?? "Session storage is unavailable.",
       );
     }
-    scrollToLatest();
   }
 
   function handleResponse(
@@ -766,7 +458,7 @@ export function mountChatView(controller: WebviewController) {
         controller.state.activeInspector
       ) {
         inspector.update(controller.state.activeInspector);
-        updateExecutionState(controller.state.activeInspector.phase);
+        transcript.setExecutionPhase(controller.state.activeInspector.phase);
       }
     } else if (data.type === "contextCompaction") {
       inspector.setCompaction(data.state, data.message);
@@ -797,7 +489,11 @@ export function mountChatView(controller: WebviewController) {
       if (data.requestId !== controller.state.activeRequestId) {
         return;
       }
-      scheduleStreamRender();
+      transcript.scheduleStream(
+        data.requestId,
+        controller.state.streamedContent,
+        controller.state.streamedThinking,
+      );
     } else if (data.type === "chatDone") {
       if (data.requestId !== controller.state.activeRequestId) {
         return;
@@ -811,8 +507,9 @@ export function mountChatView(controller: WebviewController) {
       const finalMessage = [...data.messages]
         .reverse()
         .find((message) => message.role === "assistant" && message.content);
-      if (!activeAssistantItem && finalMessage) {
-        appendMessage("assistant", finalMessage.content, finalMessage.thinking);
+      transcript.flushStream();
+      if (!transcript.hasStream && finalMessage) {
+        transcript.appendMessage("assistant", finalMessage.content, finalMessage.thinking);
       }
       saveState();
       finishActiveRequest();
@@ -825,23 +522,23 @@ export function mountChatView(controller: WebviewController) {
       if (data.requestId !== controller.state.activeRequestId) {
         return;
       }
-      appendMessage("error", `Error: ${data.message}`);
+      transcript.flushStream();
+      transcript.appendMessage("error", `Error: ${data.message}`);
       finishActiveRequest();
     } else if (data.type === "chatCancelled") {
       if (data.requestId !== controller.state.activeRequestId) {
         return;
       }
-      appendMessage("assistant", "Generation cancelled.");
+      transcript.flushStream();
+      transcript.appendMessage("assistant", "Generation cancelled.");
       finishActiveRequest();
     } else if (data.type === "agentStatus") {
       if (data.status.requestId !== controller.state.activeRequestId) {
         return;
       }
-      agentStatus.hidden = false;
-      agentStatus.textContent =
-        `${data.status.operation}: ${data.status.toolName} · ${data.status.targetPath} · ` +
-        `iteration ${data.status.iteration}`;
-      placeExecutionStatus();
+      transcript.setAgentStatus(
+        `${data.status.operation}: ${data.status.toolName} · ${data.status.targetPath} · iteration ${data.status.iteration}`,
+      );
     } else if (data.type === "toolApproval") {
       if (data.approval.requestId !== controller.state.activeRequestId) {
         return;
@@ -858,7 +555,7 @@ export function mountChatView(controller: WebviewController) {
           : data.approved
             ? "approved"
             : "rejected / no changes";
-      appendMessage(
+      transcript.appendMessage(
         "tool",
         `${outcome}\n${data.result}`,
         "",
@@ -876,13 +573,10 @@ export function mountChatView(controller: WebviewController) {
   }
 
   function finishActiveRequest(): void {
-    cancelStreamRender();
-    renderStreamedAssistant();
+    transcript.finishStream();
     controller.finishRequest();
-    activeAssistantItem = null;
     approvalPanel.update(null);
-    agentStatus.hidden = true;
-    placeExecutionStatus();
+    transcript.setAgentVisible(false);
     composer.focus();
   }
 
@@ -899,9 +593,7 @@ export function mountChatView(controller: WebviewController) {
       approvalId,
       approved,
     });
-    agentStatus.textContent = approved
-      ? "Approval granted; applying change..."
-      : "Change rejected.";
+    transcript.setAgentStatus(approved ? "Approval granted; applying change..." : "Change rejected.");
     controller.state.activeApproval = null;
   }
 
@@ -950,7 +642,6 @@ export function mountChatView(controller: WebviewController) {
 
     const requestId = createRequestId();
     controller.beginRequest(requestId, header.selectedMode);
-    activeAssistantItem = null;
     composer.clear();
     attachmentPicker.dismissSuggestions();
     setStatus("generating");
@@ -964,7 +655,7 @@ export function mountChatView(controller: WebviewController) {
           ? { attachments: submittedAttachments }
           : {}),
       });
-      appendMessage(
+      transcript.appendMessage(
         "user",
         text,
         "",
@@ -1012,7 +703,7 @@ export function mountChatView(controller: WebviewController) {
           ? { attachments: submittedAttachments }
           : {}),
       });
-      appendMessage(
+      transcript.appendMessage(
         "user",
         text,
         "",
@@ -1065,6 +756,7 @@ export function mountChatView(controller: WebviewController) {
       settings.dispose();
       attachmentPicker.dispose();
       composer.dispose();
+      transcript.dispose();
       approvalPanel.dispose();
     },
   };

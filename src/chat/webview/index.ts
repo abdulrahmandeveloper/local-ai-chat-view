@@ -1,4 +1,4 @@
-import { mountChatView } from "../webview";
+import { mountChatView } from "./mountChatView";
 import { createWebviewBridge } from "./bridge";
 import { WebviewController } from "./controllers/WebviewController";
 
