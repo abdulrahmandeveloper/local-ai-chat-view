@@ -1,4 +1,4 @@
-import type { SessionLease, SessionStore } from "../../SessionStore";
+import type { SessionLease, SessionStore } from "./SessionStore";
 import type { ChatSession } from "../types/execution.types";
 
 interface SessionPersistenceDependencies {

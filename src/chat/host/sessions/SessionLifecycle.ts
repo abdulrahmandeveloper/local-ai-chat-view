@@ -1,6 +1,6 @@
 import type { SessionPersistence } from "./SessionPersistence";
 import { randomBytes } from "node:crypto";
-import type { SessionStore } from "../../SessionStore";
+import type { SessionStore } from "./SessionStore";
 import { DEFAULT_CHAT_PREFERENCES } from "../../shared/constants/preferences.constants";
 import type { ExtensionResponse } from "../../shared/protocol/types/response.types";
 import type { WebviewStateSnapshot } from "../../shared/protocol/types/snapshot.types";
