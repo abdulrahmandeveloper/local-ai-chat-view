@@ -3,7 +3,7 @@ import type { ConversationMessage } from "../chat/shared/types/message.types";
 import type { InferenceOptions } from "../chat/shared/types/preferences.types";
 import type { AgentMessage } from "./types/agent.types";
 import { estimateTokens } from "./contextBudget";
-import { OllamaService } from "../service/ollama-service";
+import { OllamaService } from "../integrations/ollama/OllamaService";
 
 export interface CompactionProgress {
   completedBatches: number;

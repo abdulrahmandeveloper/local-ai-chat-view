@@ -5,7 +5,7 @@ import type {
   OllamaAgentPayload,
 } from "../integrations/ollama/types/payload.types";
 import type { AgentMessage, AgentToolStatus, ToolCall } from "./types/agent.types";
-import { OllamaInferenceStats, OllamaService } from "../service/ollama-service";
+import { OllamaInferenceStats, OllamaService } from "../integrations/ollama/OllamaService";
 import { ApprovalHandler, ToolRegistry } from "./ToolRegistry";
 import {
   compressToolResultMessages,

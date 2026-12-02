@@ -5,7 +5,7 @@ import {
   PreparedWorkspaceChange,
   WorkspaceOperation,
   WorkspaceService,
-} from "../services/WorkspaceService";
+} from "../workspace/WorkspaceService";
 
 export interface ToolApprovalRequest {
   approvalId: string;
