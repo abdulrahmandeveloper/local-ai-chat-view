@@ -1,3 +1,4 @@
+import { mountComposer } from "./webview/components/Composer";
 import { mountAttachmentPicker } from "./webview/components/AttachmentPicker";
 import { mountSettingsPanel } from "./webview/components/SettingsPanel";
 import { mountSessionPanel } from "./webview/components/SessionPanel";
@@ -57,8 +58,6 @@ export function mountChatView(controller: WebviewController) {
   const chatForm = requiredElement<HTMLFormElement>("chat-form");
   const messageInput = requiredElement<HTMLTextAreaElement>("message-input");
   const messageList = requiredElement<HTMLOListElement>("messages");
-  const sendButton = requiredElement<HTMLButtonElement>("send-button");
-  const sendButtonIcon = requiredSvgElement("send-button-icon");
   const sessions = mountSessionPanel(
     requiredElement<HTMLDetailsElement>("sessions-panel"),
     requiredElement<HTMLDialogElement>("session-rename-dialog"),
@@ -105,11 +104,24 @@ export function mountChatView(controller: WebviewController) {
   const attachmentPicker = mountAttachmentPicker(chatForm, messageInput, {
     onRequest: (request) => controller.send(request),
     onDraftChange: () => {
-      resizeMessageInput();
+      composer.resize();
       updateControls();
     },
   });
-  const contextEstimate = requiredElement<HTMLSpanElement>("context-estimate");
+  const composer = mountComposer(chatForm, messageInput, {
+    onDraftChange: () => {
+      attachmentPicker.updateMentionSearch();
+      updateControls();
+    },
+    onShortcut: (event) => attachmentPicker.handleKeydown(event),
+    onSubmit: submitDraft,
+    onStop: () => {
+      const requestId = controller.state.activeRequestId;
+      if (requestId) {
+        controller.send({ type: "cancel", requestId });
+      }
+    },
+  });
 
   settings.setPreferences(controller.state);
   header.setMode(controller.state.mode);
@@ -120,14 +132,6 @@ export function mountChatView(controller: WebviewController) {
       throw new Error(`Missing required chat element: ${id}`);
     }
     return element as T;
-  }
-
-  function requiredSvgElement(id: string): SVGSVGElement {
-    const element = document.getElementById(id);
-    if (!(element instanceof SVGSVGElement)) {
-      throw new Error(`Missing required chat icon: ${id}`);
-    }
-    return element;
   }
 
   function saveState(): void {
@@ -189,7 +193,6 @@ export function mountChatView(controller: WebviewController) {
     const hasModel = controller.state.models.some(
       (model) => model.name === header.selectedModel,
     );
-    const contextOverBudget = updateContextEstimate();
     const imageCapabilityMissing =
       controller.state.pendingAttachments.some(
         (item) => item.kind === "image",
@@ -198,20 +201,6 @@ export function mountChatView(controller: WebviewController) {
       header.selectedMode === "agent" &&
       controller.state.modelCapabilities.status === "known" &&
       controller.state.modelCapabilities.toolCalling === false;
-    contextEstimate.classList.toggle(
-      "context-estimate--warning",
-      contextOverBudget || imageCapabilityMissing || agentToolsUnsupported,
-    );
-    if (imageCapabilityMissing) {
-      contextEstimate.textContent += " · Vision support unconfirmed";
-      contextEstimate.title =
-        "Image requests require a model confirmed to support vision by Ollama /api/show.";
-    } else if (agentToolsUnsupported) {
-      contextEstimate.textContent += " · Tool calling unsupported";
-      contextEstimate.title =
-        "Agent mode requires a model that supports tool calling.";
-    }
-    messageInput.disabled = readOnly;
     header.setDisabled(requestBusy, readOnly);
     settings.setControls(requestBusy || readOnly, generating, header.selectedMode);
     sessions.update(controller.state.sessions, controller.state.currentSessionId, requestBusy, readOnly);
@@ -220,35 +209,18 @@ export function mountChatView(controller: WebviewController) {
       ? contextMemory?.chat
       : contextMemory?.agent.find((item) => item.workspaceUri === workspaceUri);
     inspector.setContext(summary, requestBusy || readOnly);
-    sendButton.disabled = generating
-      ? false
-      : readOnly ||
-        controller.state.status !== "ready" ||
-        !hasModel ||
-        (messageInput.value.trim().length === 0 &&
-          controller.state.pendingAttachments.length === 0) ||
-        contextOverBudget ||
-        imageCapabilityMissing ||
-        agentToolsUnsupported;
-    const sendLabel = generating
-      ? controller.state.activeMode === "agent"
-        ? "Stop agent"
-        : "Stop generation"
-      : header.selectedMode === "agent"
-        ? "Run agent"
-        : "Send message";
-    const iconPath = document.createElementNS(
-      "http://www.w3.org/2000/svg",
-      "path",
-    );
-    iconPath.setAttribute(
-      "d",
-      generating ? "M7 7h10v10H7z" : "M12 19V5M5 12l7-7 7 7",
-    );
-    sendButtonIcon.replaceChildren(iconPath);
-    sendButton.classList.toggle("send-button--stop", generating);
-    sendButton.title = sendLabel;
-    sendButton.setAttribute("aria-label", sendLabel);
+    composer.update({
+      ready: controller.state.status === "ready" && hasModel,
+      readOnly,
+      generating,
+      mode: generating ? controller.state.activeMode : header.selectedMode,
+      systemPrompt: controller.state.systemPrompt,
+      numCtx: controller.state.numCtx,
+      numPredict: controller.state.numPredict,
+      attachments: controller.state.pendingAttachments,
+      imageCapabilityMissing,
+      agentToolsUnsupported,
+    });
     attachmentPicker.setDisabled(requestBusy || readOnly);
   }
 
@@ -283,15 +255,6 @@ export function mountChatView(controller: WebviewController) {
     if (panel === "sessions") {
       controller.send({ type: "listSessions" });
     }
-  }
-
-  function resizeMessageInput(): void {
-    messageInput.style.height = "auto";
-    const maxHeight = 140;
-    const nextHeight = Math.min(messageInput.scrollHeight, maxHeight);
-    messageInput.style.height = `${nextHeight}px`;
-    messageInput.style.overflowY =
-      messageInput.scrollHeight > maxHeight ? "auto" : "hidden";
   }
 
   function appendMessage(
@@ -529,35 +492,6 @@ export function mountChatView(controller: WebviewController) {
       );
     }
     updateControls();
-  }
-
-  function updateContextEstimate(): boolean {
-    const prompt = messageInput.value.trim();
-    const promptBytes = new TextEncoder().encode(
-      `${controller.state.systemPrompt}\n${prompt}`,
-    ).byteLength;
-    const attachmentsCost = controller.state.pendingAttachments.reduce(
-      (total, item) => total + item.estimatedContextCostTokens,
-      0,
-    );
-    const estimatedTokens = Math.ceil(promptBytes / 3) + attachmentsCost;
-    const outputReserve = Math.max(
-      512,
-      Math.min(
-        controller.state.numPredict ?? 512,
-        Math.floor(controller.state.numCtx / 2),
-      ),
-    );
-    const availableTokens = Math.max(
-      0,
-      controller.state.numCtx - outputReserve,
-    );
-    const overBudget = estimatedTokens > availableTokens;
-    contextEstimate.textContent = `New turn ~${estimatedTokens.toLocaleString()} / ${availableTokens.toLocaleString()} tokens`;
-    contextEstimate.title =
-      "Approximate estimate for this message and attached context; image use varies by model and dimensions. Older history may be trimmed.";
-    contextEstimate.classList.toggle("context-estimate--warning", overBudget);
-    return overBudget;
   }
 
   function scheduleStreamRender(): void {
@@ -949,7 +883,7 @@ export function mountChatView(controller: WebviewController) {
     approvalPanel.update(null);
     agentStatus.hidden = true;
     placeExecutionStatus();
-    messageInput.focus();
+    composer.focus();
   }
 
   function createRequestId(): string {
@@ -970,23 +904,6 @@ export function mountChatView(controller: WebviewController) {
       : "Change rejected.";
     controller.state.activeApproval = null;
   }
-
-  messageInput.addEventListener("input", () => {
-    resizeMessageInput();
-    attachmentPicker.updateMentionSearch();
-    updateControls();
-  });
-  messageInput.addEventListener("keydown", (event) => {
-    if (attachmentPicker.handleKeydown(event)) {
-      return;
-    }
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-      event.preventDefault();
-      if (!sendButton.disabled) {
-        chatForm.requestSubmit();
-      }
-    }
-  });
 
   function changeModel(model: string): void {
     controller.state.selectedModel =
@@ -1009,19 +926,7 @@ export function mountChatView(controller: WebviewController) {
     updateControls();
   }
 
-  sendButton.addEventListener("click", (event) => {
-    if (!controller.state.activeRequestId) {
-      return;
-    }
-    event.preventDefault();
-    controller.send({
-      type: "cancel",
-      requestId: controller.state.activeRequestId,
-    });
-  });
-
-  chatForm.addEventListener("submit", (event) => {
-    event.preventDefault();
+  function submitDraft(text: string): void {
     if (controller.state.activeRequestId) {
       return;
     }
@@ -1035,7 +940,6 @@ export function mountChatView(controller: WebviewController) {
     ) {
       return;
     }
-    const text = messageInput.value.trim();
     if (!text && controller.state.pendingAttachments.length === 0) {
       return;
     }
@@ -1047,9 +951,8 @@ export function mountChatView(controller: WebviewController) {
     const requestId = createRequestId();
     controller.beginRequest(requestId, header.selectedMode);
     activeAssistantItem = null;
-    messageInput.value = "";
+    composer.clear();
     attachmentPicker.dismissSuggestions();
-    resizeMessageInput();
     setStatus("generating");
     saveState();
 
@@ -1151,7 +1054,7 @@ export function mountChatView(controller: WebviewController) {
         attachmentIds,
       });
     }
-  });
+  }
 
   return {
     handleResponse,
@@ -1161,6 +1064,7 @@ export function mountChatView(controller: WebviewController) {
       sessions.dispose();
       settings.dispose();
       attachmentPicker.dispose();
+      composer.dispose();
       approvalPanel.dispose();
     },
   };
