@@ -15,8 +15,7 @@ suite("Session lifecycle", () => {
         getSessionStore: () => store,
         hasActiveRequests: () => false,
         resetAgentWorkspace: () => {},
-        flushSessionSave: async () => {},
-        persistCurrentSession: async () => {},
+        persistence: { flush: async () => {}, save: async () => {} },
         ensureWritableSession: async () => true,
         post: async (_view, response) => {
           if (response.type === "sessionError") {
