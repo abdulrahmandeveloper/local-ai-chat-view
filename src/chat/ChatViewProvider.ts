@@ -1,3 +1,4 @@
+import { AttachmentWorkflow, type AttachmentCommand } from "./host/attachments/AttachmentWorkflow";
 import { SessionStorageCoordinator } from "./host/sessions/SessionStorageCoordinator";
 import { SessionPersistence } from "./host/sessions/SessionPersistence";
 import { SessionLifecycle } from "./host/sessions/SessionLifecycle";
@@ -16,8 +17,6 @@ import { ModelCapabilityService } from "../attachments/ModelCapabilityService";
 import {
   MAX_IMAGES_PER_REQUEST,
   MAX_REQUEST_ATTACHMENT_BYTES,
-  MAX_SESSION_ATTACHMENT_BYTES,
-  MAX_SESSION_ATTACHMENT_COUNT,
 } from "../attachments/constants/limits.constants";
 import { AgentService } from "../agent/AgentService";
 import {
@@ -111,7 +110,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private deactivation?: Promise<void>;
   private readonly windowStateListener: vscode.Disposable;
   private disposed = false;
-  private attachmentMutationInProgress = false;
+  private readonly attachments: AttachmentWorkflow;
   private contextCompactionInProgress = false;
   private contextCompactionController?: AbortController;
 
@@ -166,6 +165,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       waitForActiveRequests: () => this.waitForActiveRequests(),
       resetAgentWorkspace: () => { this.agentWorkspace = undefined; },
       getCurrentView: () => this.currentView,
+      post: (view, message) => this.post(view, message),
+      postState: (view) => this.postState(view),
+      errorMessage: (error) => this.errorMessage(error),
+    });
+    this.attachments = new AttachmentWorkflow({
+      storage: this.storage,
+      getSession: () => this.sessionLifecycle.current,
+      save: () => this.sessionPersistence.save(),
+      hasActiveRequests: () => this.activeRequests.size > 0,
+      getWorkspace: () => this.agentWorkspace,
+      setWorkspace: (folder) => { this.agentWorkspace = folder; },
+      selectTrustedWorkspace: () => this.selectTrustedWorkspace(),
       post: (view, message) => this.post(view, message),
       postState: (view) => this.postState(view),
       errorMessage: (error) => this.errorMessage(error),
@@ -266,31 +277,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     webviewView.webview.html = this.getHtml(webviewView.webview);
   }
 
-  async executeAttachmentCommand(
-    command:
-      | "attachFiles"
-      | "attachImages"
-      | "attachFolder"
-      | "attachActiveEditor"
-      | "attachSelection"
-      | "attachClipboardText",
-  ): Promise<void> {
-    const view = this.currentView;
-    if (command === "attachFiles") {
-      await this.browseAttachments(view, false);
-    } else if (command === "attachImages") {
-      await this.browseAttachments(view, true);
-    } else if (command === "attachFolder") {
-      await this.browseAttachmentFolder(view);
-    } else if (command === "attachActiveEditor") {
-      await this.attachActiveEditor(view, false);
-    } else if (command === "attachSelection") {
-      await this.attachActiveEditor(view, true);
-    } else {
-      await this.addAttachment(view, () =>
-        this.attachmentService.attachClipboardText(this.sessionLifecycle.current.id),
-      );
-    }
+  executeAttachmentCommand(command: AttachmentCommand): Promise<void> {
+    return this.attachments.handle(this.currentView, { type: command });
   }
 
   private async handleMessage(
@@ -327,7 +315,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     if (
-      this.attachmentMutationInProgress &&
+      this.attachments.mutating &&
       (request.type === "chat" ||
         request.type === "agent" ||
         request.type === "newConversation" ||
@@ -456,41 +444,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         request.payload,
         request.attachmentIds,
       );
-    } else if (
-      request.type === "attachFiles" ||
-      request.type === "attachImages"
-    ) {
-      await this.browseAttachments(
-        webviewView,
-        request.type === "attachImages",
-      );
-    } else if (request.type === "attachFolder") {
-      await this.browseAttachmentFolder(webviewView);
-    } else if (request.type === "attachActiveEditor") {
-      await this.attachActiveEditor(webviewView, false);
-    } else if (request.type === "attachSelection") {
-      await this.attachActiveEditor(webviewView, true);
-    } else if (request.type === "attachClipboardText") {
-      await this.addAttachment(webviewView, () =>
-        this.attachmentService.attachClipboardText(this.sessionLifecycle.current.id),
-      );
-    } else if (request.type === "attachDroppedFiles") {
-      await this.attachDroppedFiles(webviewView, request.files);
-    } else if (request.type === "attachWorkspacePath") {
-      await this.addAttachment(webviewView, async () => {
-        const folder = await this.currentAttachmentWorkspace();
-        return this.attachmentService.attachWorkspacePath(
-          this.sessionLifecycle.current.id,
-          folder,
-          request.candidate,
-        );
-      });
-    } else if (request.type === "removePendingAttachment") {
-      await this.removePendingAttachment(webviewView, request.attachmentId);
-    } else if (request.type === "loadAttachmentPreview") {
-      await this.loadAttachmentPreview(webviewView, request.attachmentId);
-    } else if (request.type === "searchWorkspaceAttachments") {
-      await this.searchWorkspaceAttachments(webviewView, request.query);
+    } else {
+      await this.attachments.handle(webviewView, request);
     }
   }
 
@@ -604,389 +559,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         `Unable to inspect capabilities for Ollama model "${modelName}".`,
         error,
       );
-    }
-  }
-
-  private async browseAttachments(
-    view: vscode.WebviewView | undefined,
-    imagesOnly: boolean,
-  ): Promise<void> {
-    try {
-      const selection = await vscode.window.showOpenDialog({
-        canSelectFiles: true,
-        canSelectFolders: false,
-        canSelectMany: true,
-        ...(imagesOnly
-          ? { filters: { Images: ["png", "jpg", "jpeg", "webp"] } }
-          : {}),
-        openLabel: imagesOnly ? "Attach images" : "Attach files",
-      });
-      if (!selection?.length) {
-        return;
-      }
-      const service = this.attachmentService;
-      await this.addAttachments(
-        view,
-        selection.map((uri) => async () => {
-          const reference = await service.attachLocalFile(
-            this.sessionLifecycle.current.id,
-            uri,
-          );
-          if (imagesOnly && reference.kind !== "image") {
-            await this.storage.store.attachmentStore.remove(
-              this.sessionLifecycle.current.id,
-              reference.id,
-            );
-            throw new Error(`"${reference.name}" is not a supported image.`);
-          }
-          return reference;
-        }),
-      );
-    } catch (error) {
-      await this.postAttachmentError(view, error);
-    }
-  }
-
-  private async browseAttachmentFolder(
-    view: vscode.WebviewView | undefined,
-  ): Promise<void> {
-    try {
-      const selection = await vscode.window.showOpenDialog({
-        canSelectFiles: false,
-        canSelectFolders: true,
-        canSelectMany: false,
-        openLabel: "Attach folder tree",
-      });
-      if (!selection?.[0]) {
-        return;
-      }
-      await this.addAttachment(view, () =>
-        this.attachmentService.attachLocalFolder(
-          this.sessionLifecycle.current.id,
-          selection[0],
-        ),
-      );
-    } catch (error) {
-      await this.postAttachmentError(view, error);
-    }
-  }
-
-  private async attachActiveEditor(
-    view: vscode.WebviewView | undefined,
-    selectionOnly: boolean,
-  ): Promise<void> {
-    const editor = vscode.window.activeTextEditor;
-    if (!editor) {
-      await this.postAttachmentError(
-        view,
-        new Error("Open a text editor before attaching its contents."),
-      );
-      return;
-    }
-    await this.addAttachment(view, () =>
-      this.attachmentService.attachEditor(
-        this.sessionLifecycle.current.id,
-        editor.document,
-        selectionOnly ? editor.selection : undefined,
-      ),
-    );
-  }
-
-  private async attachDroppedFiles(
-    view: vscode.WebviewView,
-    files: Array<{ name: string; mediaType: string; dataBase64: string }>,
-  ): Promise<void> {
-    const service = this.attachmentService;
-    await this.addAttachments(
-      view,
-      files.map(
-        (file) => () => service.attachDroppedFile(this.sessionLifecycle.current.id, file),
-      ),
-    );
-  }
-
-  private async addAttachment(
-    view: vscode.WebviewView | undefined,
-    create: () => Promise<AttachmentReference>,
-  ): Promise<void> {
-    await this.addAttachments(view, [create]);
-  }
-
-  private async addAttachments(
-    view: vscode.WebviewView | undefined,
-    create: Array<() => Promise<AttachmentReference>>,
-  ): Promise<void> {
-    if (this.sessionLifecycle.current.readOnly) {
-      await this.postAttachmentError(
-        view,
-        new Error("This session is read-only in another VS Code window."),
-      );
-      return;
-    }
-    if (!this.storage.ready) {
-      await this.postAttachmentError(
-        view,
-        new Error(this.storage.storageUnavailableMessage()),
-      );
-      return;
-    }
-    if (this.activeRequests.size > 0 || this.storage.changing) {
-      await this.postAttachmentError(
-        view,
-        new Error(
-          "Stop the active request or storage operation before changing attachments.",
-        ),
-      );
-      return;
-    }
-    if (this.attachmentMutationInProgress) {
-      await this.postAttachmentError(
-        view,
-        new Error("An attachment operation is already in progress."),
-      );
-      return;
-    }
-    const pending = this.sessionLifecycle.current.pendingAttachments ?? [];
-    try {
-      this.attachmentService.validatePendingCount(
-        pending.length,
-        create.length,
-      );
-    } catch (error) {
-      await this.postAttachmentError(view, error);
-      return;
-    }
-    this.attachmentMutationInProgress = true;
-    let added = false;
-    let committed = false;
-    const originalPending = [...pending];
-    try {
-      this.sessionLifecycle.current.pendingAttachments ??= [];
-      for (const createAttachment of create) {
-        const reference = await createAttachment();
-        const existing = this.sessionAttachmentReferences();
-        const totalBytes = existing.reduce(
-          (sum, item) => sum + item.sizeBytes,
-          0,
-        );
-        if (
-          existing.length >= MAX_SESSION_ATTACHMENT_COUNT ||
-          totalBytes + reference.sizeBytes > MAX_SESSION_ATTACHMENT_BYTES
-        ) {
-          await this.storage.store.attachmentStore.remove(
-            this.sessionLifecycle.current.id,
-            reference.id,
-          );
-          throw new Error(
-            `This session is limited to ${MAX_SESSION_ATTACHMENT_COUNT} attachments and ${MAX_SESSION_ATTACHMENT_BYTES / (1024 * 1024)} MiB of attachment data.`,
-          );
-        }
-        this.sessionLifecycle.current.pendingAttachments.push(reference);
-        added = true;
-      }
-      if (added) {
-        await this.sessionPersistence.save();
-        committed = true;
-        if (view) {
-          await this.post(view, {
-            type: "attachmentsUpdated",
-            sessionId: this.sessionLifecycle.current.id,
-            attachments: this.sessionLifecycle.current.pendingAttachments,
-          });
-          await this.postState(view);
-        } else {
-          await vscode.window.showInformationMessage(
-            `Added ${create.length} attachment(s) to the current conversation.`,
-          );
-        }
-      }
-    } catch (error) {
-      let reportedError: unknown = error;
-      if (added && !committed) {
-        try {
-          await this.sessionPersistence.save();
-          committed = true;
-          if (view) {
-            await this.postState(view);
-          }
-        } catch (saveError) {
-          const newReferences = (
-            this.sessionLifecycle.current.pendingAttachments ?? []
-          ).filter(
-            (item) =>
-              !originalPending.some((previous) => previous.id === item.id),
-          );
-          const cleanupErrors: string[] = [];
-          for (const reference of newReferences) {
-            try {
-              await this.storage.store.attachmentStore.remove(
-                this.sessionLifecycle.current.id,
-                reference.id,
-              );
-            } catch (cleanupError) {
-              cleanupErrors.push(this.errorMessage(cleanupError));
-            }
-          }
-          this.sessionLifecycle.current.pendingAttachments = originalPending;
-          reportedError = new Error(
-            `Unable to save attachments: ${this.errorMessage(saveError)}` +
-              (cleanupErrors.length > 0
-                ? ` Attachment cleanup also failed: ${cleanupErrors.join("; ")}`
-                : ""),
-          );
-        }
-      }
-      await this.postAttachmentError(view, reportedError);
-    } finally {
-      this.attachmentMutationInProgress = false;
-    }
-  }
-
-  private async removePendingAttachment(
-    view: vscode.WebviewView,
-    attachmentId: string,
-  ): Promise<void> {
-    if (this.activeRequests.size > 0 || this.sessionLifecycle.current.readOnly) {
-      await this.postAttachmentError(
-        view,
-        new Error(
-          "Attachments cannot be changed while this session is busy or read-only.",
-        ),
-      );
-      return;
-    }
-    const pending = this.sessionLifecycle.current.pendingAttachments ?? [];
-    const index = pending.findIndex((item) => item.id === attachmentId);
-    if (index < 0) {
-      return;
-    }
-    const reference = pending[index];
-    let persisted = false;
-    try {
-      pending.splice(index, 1);
-      await this.sessionPersistence.save();
-      persisted = true;
-      await this.post(view, {
-        type: "attachmentsUpdated",
-        sessionId: this.sessionLifecycle.current.id,
-        attachments: pending,
-      });
-      await this.postState(view);
-      await this.storage.store.attachmentStore.remove(
-        this.sessionLifecycle.current.id,
-        attachmentId,
-      );
-    } catch (error) {
-      if (!persisted && !pending.some((item) => item.id === attachmentId)) {
-        pending.splice(Math.min(index, pending.length), 0, reference);
-      }
-      await this.postAttachmentError(view, error);
-    }
-  }
-
-  private async loadAttachmentPreview(
-    view: vscode.WebviewView,
-    attachmentId: string,
-  ): Promise<void> {
-    const reference = this.findSessionAttachment(attachmentId);
-    if (!reference || reference.kind !== "image") {
-      await this.postAttachmentError(
-        view,
-        new Error("The requested image is not part of this session."),
-      );
-      return;
-    }
-    try {
-      const bytes = await this.attachmentService.readImage(
-        this.sessionLifecycle.current.id,
-        reference,
-      );
-      await this.post(view, {
-        type: "attachmentPreview",
-        attachmentId,
-        dataUri: `data:${reference.mediaType};base64,${bytes.toString("base64")}`,
-      });
-    } catch (error) {
-      await this.postAttachmentError(view, error);
-    }
-  }
-
-  private async searchWorkspaceAttachments(
-    view: vscode.WebviewView,
-    query: string,
-  ): Promise<void> {
-    try {
-      const folder = await this.currentAttachmentWorkspace();
-      const candidates = await new WorkspaceService(
-        folder,
-      ).findAttachmentCandidates(query);
-      await this.post(view, {
-        type: "workspaceAttachmentSuggestions",
-        query,
-        candidates,
-      });
-    } catch (error) {
-      await this.post(view, {
-        type: "workspaceAttachmentSuggestions",
-        query,
-        candidates: [],
-      });
-      await this.postAttachmentError(view, error);
-    }
-  }
-
-  private async currentAttachmentWorkspace(): Promise<vscode.WorkspaceFolder> {
-    if (!vscode.workspace.isTrusted) {
-      throw new Error("Workspace attachments require a trusted workspace.");
-    }
-    const workspaceFolders = vscode.workspace.workspaceFolders ?? [];
-    if (workspaceFolders.length === 0) {
-      throw new Error(
-        "Open a local workspace to search or attach workspace files.",
-      );
-    }
-    if (
-      this.agentWorkspace &&
-      workspaceFolders.some(
-        (folder) =>
-          folder.uri.toString() === this.agentWorkspace?.uri.toString(),
-      )
-    ) {
-      return this.agentWorkspace;
-    }
-    if (workspaceFolders.length === 1) {
-      this.agentWorkspace = workspaceFolders[0];
-      return workspaceFolders[0];
-    }
-    return this.selectTrustedWorkspace();
-  }
-
-  private findSessionAttachment(
-    attachmentId: string,
-  ): AttachmentReference | undefined {
-    return this.sessionAttachmentReferences().find(
-      (item) => item.id === attachmentId,
-    );
-  }
-
-  private sessionAttachmentReferences(): AttachmentReference[] {
-    const all = [
-      ...(this.sessionLifecycle.current.pendingAttachments ?? []),
-      ...this.chatConversation.flatMap((message) => message.attachments ?? []),
-      ...this.agentConversation.flatMap((message) => message.attachments ?? []),
-    ];
-    return [...new Map(all.map((item) => [item.id, item])).values()];
-  }
-
-  private async postAttachmentError(
-    view: vscode.WebviewView | undefined,
-    error: unknown,
-  ): Promise<void> {
-    const message = this.errorMessage(error);
-    if (view) {
-      await this.post(view, { type: "attachmentError", message });
-    } else {
-      await vscode.window.showErrorMessage(message);
     }
   }
 
