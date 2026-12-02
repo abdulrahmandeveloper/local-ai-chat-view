@@ -103,6 +103,24 @@ or leave existing sessions behind. Migration verifies copied session data before
 committing the setting, never overwrites matching sessions, and blocks writes
 while cross-window session locks are checked.
 
+## Source layout
+
+- `src/chat/host/` owns VS Code view wiring and the session, storage,
+  attachment, inference, approval, and context workflows.
+- `src/chat/webview/` owns the sidebar components, presentation state, and
+  VS Code messaging bridge. Components render view data and report user actions
+  through callbacks.
+- `src/chat/shared/` owns browser-safe models, protocol contracts, and runtime
+  validators. Place types, constants, and reusable utilities in their owning
+  layer.
+- `src/integrations/ollama/` owns local Ollama transport. `src/workspace/` owns
+  workspace selection and file access. The agent and attachment modules reuse
+  those services from the extension host.
+
+The host and webview communicate through the shared protocol. Browser runtime
+imports stay clear of Node, VS Code host APIs, and host workflows. Shared
+contracts and validators stay clear of host services and DOM APIs.
+
 ## Manual testing
 
 1. Start Ollama outside VS Code.
